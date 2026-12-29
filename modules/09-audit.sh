@@ -193,22 +193,34 @@ audit_refresh_rules() {
             return "$EXIT_VALIDATION"
         fi
         log_ok "Compiled and loaded persistent audit rules via augenrules."
+    else
+        log_error "augenrules not found (on AlmaLinux 10, install package 'audit-rules'). Audit rules were NOT loaded!"
+        return "$EXIT_PREREQ"
     fi
 }
 
 module_09_audit() {
     log_section "Module 09: Auditd & Traceability"
 
-    install_packages audit
-    if pkg_available audispd-plugins; then
-        install_packages audispd-plugins
+    local audit_pkgs=(audit)
+    # AlmaLinux 10 / RHEL 10 (audit 4.x) splits auditctl & augenrules into audit-rules
+    if pkg_available audit-rules; then
+        audit_pkgs+=(audit-rules)
     fi
+    if pkg_available audispd-plugins; then
+        audit_pkgs+=(audispd-plugins)
+    fi
+    install_packages "${audit_pkgs[@]}"
 
     _configure_auditd_conf
     enable_and_start_service auditd
     audit_refresh_rules || return "$EXIT_VALIDATION"
 
-    if [[ "$DRY_RUN" -eq 0 ]] && command -v auditctl >/dev/null 2>&1; then
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        if ! command -v auditctl >/dev/null 2>&1; then
+            log_error "auditctl not found after installing audit packages (install 'audit-rules')."
+            return "$EXIT_PREREQ"
+        fi
         local rule_count
         rule_count="$(auditctl -l 2>/dev/null | grep -cv '^No rules' || true)"
         if [[ "${rule_count:-0}" -eq 0 ]]; then

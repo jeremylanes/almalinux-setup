@@ -97,7 +97,8 @@ verify_live_services_and_network() {
     ! id -nG lane | tr ' ' '\n' | grep -Fxq "docker" || { log_error "lane must not be in docker group!"; return 1; }
     log_ok "Docker CE, Compose, closed TCP socket, and group invariant verified."
 
-    # CLI tools & Git
+    # CLI tools & Git (ensure /usr/local/bin is in PATH under sudo secure_path)
+    export PATH="/usr/local/sbin:/usr/local/bin:${PATH}"
     local bins=(git nvim bat btop herdr rg fd fzf jq ncdu rsync tree lsof strace tcpdump chronyc)
     local b
     for b in "${bins[@]}"; do

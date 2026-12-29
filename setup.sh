@@ -42,6 +42,7 @@ MODE=""
 SELECTED_MODULES=()
 CONFIG_DIR="${SCRIPT_ROOT}/config"
 CLI_SERVER_NAME=""
+CLI_ADMIN_USER=""
 CLI_SSH_PUBKEY=""
 CLI_SSH_PUBKEY_FILE=""
 ROLLBACK_TARGET=""
@@ -64,6 +65,7 @@ Primary Modes:
 
 Configuration Overrides:
   --server-name <name>     Manual Marvel-inspired hostname (e.g., stark)
+  --admin-user <name>      Primary admin username (default: lane)
   --ssh-pubkey <key>       Admin SSH public key string
   --ssh-pubkey-file <path> Path to file containing admin SSH public key
   --config-dir <dir>       Alternate config directory (default: ./config)
@@ -187,6 +189,11 @@ parse_args() {
                 CLI_SERVER_NAME="$2"
                 shift 2
                 ;;
+            --admin-user)
+                [[ "$#" -ge 2 ]] || { log_error "--admin-user requires a value."; exit "$EXIT_USAGE"; }
+                CLI_ADMIN_USER="$2"
+                shift 2
+                ;;
             --ssh-pubkey)
                 [[ "$#" -ge 2 ]] || { log_error "--ssh-pubkey requires a value."; exit "$EXIT_USAGE"; }
                 CLI_SSH_PUBKEY="$2"
@@ -236,9 +243,16 @@ main() {
     parse_args "$@"
 
     load_configs "$CONFIG_DIR" || exit "$EXIT_VALIDATION"
+    if [[ -n "${CLI_ADMIN_USER:-}" ]]; then
+        if ! validate_username "$CLI_ADMIN_USER" || [[ "$CLI_ADMIN_USER" == "root" ]]; then
+            log_error "Invalid --admin-user '${CLI_ADMIN_USER}'."
+            exit "$EXIT_VALIDATION"
+        fi
+        ADMIN_USER="$CLI_ADMIN_USER"
+    fi
     init_logging "${SETUP_LOG_FILE:-/var/log/security/almalinux-setup.log}"
 
-    export CLI_SERVER_NAME CLI_SSH_PUBKEY CLI_SSH_PUBKEY_FILE
+    export CLI_SERVER_NAME CLI_ADMIN_USER CLI_SSH_PUBKEY CLI_SSH_PUBKEY_FILE ADMIN_USER
 
     case "$MODE" in
         rollback)
@@ -286,12 +300,17 @@ main() {
 
             local m
             for m in "${ALL_MODULES[@]}"; do
-                if [[ "$m" == "15-validation" && "$DRY_RUN" -eq 1 ]]; then
-                    log_dryrun "Skipping live validation report pass during --dry-run."
-                    continue
+                if [[ "$m" == "15-validation" ]]; then
+                    # Mutating provisioning is finished; NEVER roll back the entire
+                    # server because the read-only final validation report has a FAIL.
+                    _ROLLBACK_ON_ERROR=0
+                    if [[ "$DRY_RUN" -eq 1 ]]; then
+                        log_dryrun "Skipping live validation report pass during --dry-run."
+                        continue
+                    fi
                 fi
                 # Invoke directly (not on LHS of ||) so set -Eeuo pipefail and
-                # the ERR trap rollback remain active throughout the module.
+                # the ERR trap rollback remain active throughout mutating modules.
                 run_module_by_id "$m"
             done
 

@@ -70,6 +70,15 @@ module_15_validation() {
     # --- Users ---
     printf '\nUsers\n'
     local admin_user="${ADMIN_USER:-lane}"
+    # If running standalone --report without --admin-user, honor the admin user
+    # configured in /etc/sudoers.d/10-almalinux-setup-admin when present.
+    if [[ -z "${CLI_ADMIN_USER:-}" && -r /etc/sudoers.d/10-almalinux-setup-admin ]]; then
+        local detected_admin=""
+        detected_admin="$(awk '$2 == "ALL=(ALL)" { print $1; exit }' /etc/sudoers.d/10-almalinux-setup-admin || true)"
+        if [[ -n "$detected_admin" ]]; then
+            admin_user="$detected_admin"
+        fi
+    fi
     if id "$admin_user" >/dev/null 2>&1; then
         _report_line OK "$admin_user"
     else
@@ -197,16 +206,20 @@ module_15_validation() {
     fi
 
     if is_service_active auditd; then
-        if [[ "${EUID:-$(id -u)}" -eq 0 ]] && command -v auditctl >/dev/null 2>&1; then
-            local rcount
-            rcount="$(auditctl -l 2>/dev/null | grep -cv '^No rules' || true)"
-            if [[ "${rcount:-0}" -gt 0 ]]; then
-                _report_line OK "Auditd active" "${rcount} rules loaded"
+        if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+            if command -v auditctl >/dev/null 2>&1; then
+                local rcount
+                rcount="$(auditctl -l 2>/dev/null | grep -cv '^No rules' || true)"
+                if [[ "${rcount:-0}" -gt 0 ]]; then
+                    _report_line OK "Auditd active" "${rcount} rules loaded"
+                else
+                    _report_line FAIL "Auditd active" "0 rules loaded"
+                fi
             else
-                _report_line FAIL "Auditd active" "0 rules loaded"
+                _report_line FAIL "Auditd active" "auditctl missing (install audit-rules)"
             fi
         else
-            _report_line OK "Auditd active"
+            _report_line SKIP "Auditd active" "requires root to verify loaded rules"
         fi
     else
         _report_line FAIL "Auditd active" "service inactive"
@@ -240,9 +253,10 @@ module_15_validation() {
 
     # --- Tools ---
     printf '\nTools\n'
+    local herdr_bin="${HERDR_INSTALL_DIR:-/usr/local/bin}/herdr"
     if command -v nvim >/dev/null 2>&1; then _report_line OK "Neovim"; else _report_line FAIL "Neovim" "not installed"; fi
     if command -v bat >/dev/null 2>&1; then _report_line OK "Bat"; else _report_line FAIL "Bat" "not installed"; fi
-    if command -v herdr >/dev/null 2>&1; then _report_line OK "Herdr"; else _report_line FAIL "Herdr" "not installed"; fi
+    if [[ -x "$herdr_bin" ]] || command -v herdr >/dev/null 2>&1; then _report_line OK "Herdr"; else _report_line FAIL "Herdr" "not installed"; fi
     if command -v btop >/dev/null 2>&1; then _report_line OK "Btop"; else _report_line FAIL "Btop" "not installed"; fi
     if command -v git >/dev/null 2>&1; then _report_line OK "Git"; else _report_line FAIL "Git" "not installed"; fi
     if command -v rg >/dev/null 2>&1 && command -v fd >/dev/null 2>&1 && command -v fzf >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then

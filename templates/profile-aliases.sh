@@ -8,6 +8,11 @@ case "$-" in
     *) return 0 2>/dev/null || exit 0 ;;
 esac
 
+case ":${PATH:-}:" in
+    *":/usr/local/bin:"*) ;;
+    *) export PATH="/usr/local/bin:${PATH:-/usr/bin:/bin}" ;;
+esac
+
 if command -v nvim >/dev/null 2>&1; then
     export EDITOR="nvim"
     export VISUAL="nvim"

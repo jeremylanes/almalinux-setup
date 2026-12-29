@@ -315,5 +315,18 @@ assert_fail "prompt_for_ssh_pubkey rejects private key and fails on exhaustion" 
     printf '-----BEGIN OPENSSH PRIVATE KEY-----\n' | prompt_for_ssh_pubkey lane 2
 "
 
+printf '\n=== 10. Regression: sudo secure_path & Interactive Admin User Prompt ===\n'
+STRIPPED_PATH_RESULT="$(env PATH=/sbin:/bin:/usr/sbin:/usr/bin bash -c "
+    source '${SCRIPT_DIR}/lib/logging.sh'
+    source '${SCRIPT_DIR}/lib/common.sh'
+    printf '%s' \"\$PATH\"
+")"
+assert_ok "lib/common.sh restores /usr/local/bin when stripped by sudo secure_path" grep -Fq "/usr/local/bin" <<<"$STRIPPED_PATH_RESULT"
+
+ADMIN_DEFAULT="$(printf '\n' | prompt_for_admin_user "lane" 2 2>/dev/null)"
+assert_eq "prompt_for_admin_user keeps default 'lane' on Enter" "lane" "$ADMIN_DEFAULT"
+ADMIN_CUSTOM="$(printf 'root\njeremy\n' | prompt_for_admin_user "lane" 3 2>/dev/null)"
+assert_eq "prompt_for_admin_user rejects 'root' and accepts custom username" "jeremy" "$ADMIN_CUSTOM"
+
 printf '\nResults: passed=%d failed=%d\n' "$PASS_COUNT" "$FAIL_COUNT"
 [[ "$FAIL_COUNT" -eq 0 ]]

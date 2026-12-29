@@ -121,24 +121,25 @@ module_13_containers() {
     enable_and_start_service containerd
     enable_and_start_service docker
 
-    if [[ "$daemon_changed" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
-        log_info "Restarting Docker daemon to apply updated ${daemon_json}..."
-        systemctl restart docker
-    fi
-
     if [[ "$DRY_RUN" -eq 0 ]]; then
+        if is_service_active firewalld; then
+            firewall-cmd --reload >/dev/null 2>&1 || true
+            # Restart Docker after firewalld reload (or daemon.json change) so
+            # Docker's netfilter chains and docker zone are guaranteed intact.
+            systemctl restart docker
+            if firewall-cmd --get-zones 2>/dev/null | grep -qw "docker"; then
+                log_info "firewalld 'docker' zone active (bind internal containers to 127.0.0.1 or internal Compose networks)."
+            fi
+        elif [[ "$daemon_changed" -eq 1 ]]; then
+            log_info "Restarting Docker daemon to apply updated ${daemon_json}..."
+            systemctl restart docker
+        fi
+
         verify_docker_no_tcp_exposure "$daemon_json" || return "$EXIT_VALIDATION"
         log_ok "Verified zero Docker TCP socket exposure."
 
         verify_admin_not_in_docker_group "${ADMIN_USER:-lane}" || return "$EXIT_VALIDATION"
         log_ok "Verified '${ADMIN_USER:-lane}' is not in the root-equivalent 'docker' group."
-
-        if is_service_active firewalld; then
-            firewall-cmd --reload >/dev/null 2>&1 || true
-            if firewall-cmd --get-zones 2>/dev/null | grep -qw "docker"; then
-                log_info "firewalld 'docker' zone active (bind internal containers to 127.0.0.1 or internal Compose networks)."
-            fi
-        fi
 
         if command -v nft >/dev/null 2>&1; then
             log_debug "Active nftables tables: $(nft list tables 2>/dev/null | tr '\n' '; ')"

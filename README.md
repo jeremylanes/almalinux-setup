@@ -68,7 +68,7 @@ sudo ./setup.sh --rollback [session_dir]  # Restore pre-run backup snapshot
 sudo ./setup.sh --list-modules            # List all 16 modules
 ```
 
-Useful overrides: `--server-name <name>`, `--ssh-pubkey <key>`, `--ssh-pubkey-file <path>`, `--config-dir <dir>`, `--non-interactive`, `--verbose`.
+Useful overrides: `--server-name <name>`, `--admin-user <name>`, `--ssh-pubkey <key>`, `--ssh-pubkey-file <path>`, `--config-dir <dir>`, `--non-interactive`, `--verbose`.
 
 ---
 

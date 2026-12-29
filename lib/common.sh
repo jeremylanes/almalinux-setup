@@ -9,6 +9,22 @@ if [[ -n "${_ALMALINUX_SETUP_COMMON_LOADED:-}" ]]; then
 fi
 readonly _ALMALINUX_SETUP_COMMON_LOADED=1
 
+# Ensure /usr/local/bin and sbin paths are always reachable even under
+# AlmaLinux 10 sudo's restrictive secure_path (/sbin:/bin:/usr/sbin:/usr/bin).
+case ":${PATH:-}:" in
+    *":/usr/local/bin:"*) ;;
+    *) PATH="/usr/local/bin:${PATH:-/usr/bin:/bin}" ;;
+esac
+case ":${PATH}:" in
+    *":/usr/local/sbin:"*) ;;
+    *) PATH="/usr/local/sbin:${PATH}" ;;
+esac
+case ":${PATH}:" in
+    *":/usr/sbin:"*) ;;
+    *) PATH="${PATH}:/usr/sbin:/sbin" ;;
+esac
+export PATH
+
 readonly ALMALINUX_SETUP_VERSION="1.0.0"
 
 # Consistent exit codes

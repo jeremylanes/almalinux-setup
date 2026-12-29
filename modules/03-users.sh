@@ -230,6 +230,10 @@ _detect_default_ssh_pubkey() {
         files+=("/root/.ssh/authorized_keys")
     fi
 
+    if [[ "${#files[@]}" -eq 0 ]]; then
+        return 1
+    fi
+
     local f line
     for f in "${files[@]}"; do
         line="$(tr -d '\r' <"$f" | grep -vE '^[[:space:]]*(#|$)' | head -n 1 || true)"
@@ -381,10 +385,53 @@ _install_ssh_pubkey_for_user() {
     log_ok "SSH public key configured for '${username}' with strict permissions."
 }
 
+# Interactively prompt for primary admin username (Enter keeps configured default, e.g. lane).
+prompt_for_admin_user() {
+    local default_user="${1:-lane}"
+    local max_attempts="${2:-5}"
+    local attempt=0
+    local input=""
+
+    printf '\n' >&2
+    while (( attempt < max_attempts )); do
+        attempt=$((attempt + 1))
+        if ! read -r -p "Admin username [${default_user}]: " input; then
+            printf '%s' "$default_user"
+            return 0
+        fi
+        input="${input%$'\r'}"
+        input="${input#"${input%%[![:space:]]*}"}"
+        input="${input%"${input##*[![:space:]]}"}"
+        if [[ -z "$input" ]]; then
+            printf '%s' "$default_user"
+            return 0
+        fi
+        input="${input,,}"
+        if [[ "$input" == "root" ]]; then
+            log_warn "Admin user cannot be 'root' (attempt ${attempt}/${max_attempts})."
+            continue
+        fi
+        if validate_username "$input"; then
+            printf '%s' "$input"
+            return 0
+        fi
+        log_warn "Invalid Linux username '${input}' (use lowercase letters, digits, '-' or '_')."
+    done
+
+    log_error "Failed to obtain a valid admin username after ${max_attempts} attempts."
+    return 1
+}
+
 module_03_users() {
     log_section "Module 03: Admin User, RBAC & Sudoers"
 
-    local admin_user="${ADMIN_USER:-lane}"
+    local admin_user="${CLI_ADMIN_USER:-${ADMIN_USER:-lane}}"
+    if [[ -z "${CLI_ADMIN_USER:-}" && "${NON_INTERACTIVE:-0}" -eq 0 && "${DRY_RUN:-0}" -eq 0 && -t 0 ]]; then
+        admin_user="$(prompt_for_admin_user "$admin_user")" || return "$EXIT_VALIDATION"
+    fi
+    ADMIN_USER="$admin_user"
+    export ADMIN_USER
+
     local ssh_group="${SSH_ALLOW_GROUP:-ssh-users}"
     local apps_dir="${APPS_BASE_DIR:-/opt/apps}"
 
