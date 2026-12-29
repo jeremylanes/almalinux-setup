@@ -314,9 +314,25 @@ module_04_ssh() {
         log_ok "sshd configuration unchanged and service already active."
     fi
 
-    log_warn "MANDATORY INDEPENDENT SSH TEST: Keep this session open and verify a NEW connection from an external machine:"
-    log_warn "  ssh -v -p ${ssh_port} ${ADMIN_USER:-lane}@<server-ip>"
-    log_warn "Do NOT consider SSH hardening validated until an external login succeeds and root/password login is refused."
+    log_warn "MANDATORY INDEPENDENT SSH TEST: Keep this session open and test from an EXTERNAL machine:"
+    log_warn "  1. ssh -v -p ${ssh_port} ${ADMIN_USER:-lane}@<server-ip>                         (must succeed)"
+    log_warn "  2. ssh -o PubkeyAuthentication=no -p ${ssh_port} ${ADMIN_USER:-lane}@<server-ip> (must fail)"
+    log_warn "  3. ssh -p ${ssh_port} root@<server-ip>                                           (must fail)"
+
+    local ext_marker="/var/log/security/ssh-external-verified"
+    rm -f "$ext_marker" 2>/dev/null || true
+    if [[ "${NON_INTERACTIVE:-0}" -eq 0 && -t 0 ]]; then
+        if confirm_action "Have you verified a NEW independent SSH login as '${ADMIN_USER:-lane}' from another terminal?" "false"; then
+            mkdir -p /var/log/security
+            printf 'verified_utc=%s user=%s port=%s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "${ADMIN_USER:-lane}" "${ssh_port}" >"$ext_marker"
+            chmod 0640 "$ext_marker"
+            log_ok "Independent external SSH validation confirmed by operator."
+        else
+            log_warn "External SSH login check remains PENDING (not marked OK). If external login fails, run: sudo ./setup.sh --rollback"
+        fi
+    else
+        log_warn "Non-interactive mode: external SSH login check cannot run automatically and remains PENDING."
+    fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

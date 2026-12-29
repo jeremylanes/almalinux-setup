@@ -146,7 +146,11 @@ module_15_validation() {
         else
             _report_line WARN "Post-quantum KEX availability" "hybrid PQ KEX not active; classical curve25519 used"
         fi
-        _report_line WARN "External SSH login check" "requires independent manual test from external host"
+        if [[ -f /var/log/security/ssh-external-verified ]]; then
+            _report_line OK "External SSH login check" "confirmed by operator"
+        else
+            _report_line WARN "External SSH login check" "PENDING - requires independent manual test from external host"
+        fi
     else
         _report_line SKIP "Root login disabled" "requires root and sshd"
         _report_line SKIP "Password authentication disabled" "requires root and sshd"
@@ -264,6 +268,32 @@ module_15_validation() {
     else
         _report_line FAIL "Core CLI utilities" "one or more of rg/fd/fzf/jq missing"
     fi
+    if [[ "${ENABLE_FISH_SHELL:-true}" == "true" ]]; then
+        local fish_bin
+        fish_bin="$(command -v fish 2>/dev/null || true)"
+        if [[ -n "$fish_bin" && -x "$fish_bin" ]]; then
+            if [[ -f /etc/shells ]] && grep -Fxq "$fish_bin" /etc/shells; then
+                local admin_sh
+                admin_sh="$(getent passwd "$admin_user" 2>/dev/null | cut -d: -f7 || true)"
+                if [[ "$admin_sh" == "$fish_bin" ]]; then
+                    local fish_cfg="/home/${admin_user}/.config/fish/config.fish"
+                    if [[ "${EUID:-$(id -u)}" -eq 0 && -f "$fish_cfg" ]] && fish -n "$fish_cfg" >/dev/null 2>&1; then
+                        _report_line OK "Fish shell (${admin_user})" "${fish_bin}, config.fish valid"
+                    elif [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+                        _report_line OK "Fish shell (${admin_user})" "${fish_bin}"
+                    else
+                        _report_line FAIL "Fish shell (${admin_user})" "config.fish missing or syntax error"
+                    fi
+                else
+                    _report_line FAIL "Fish shell (${admin_user})" "login shell is '${admin_sh}', expected '${fish_bin}'"
+                fi
+            else
+                _report_line FAIL "Fish shell (${admin_user})" "${fish_bin} not listed in /etc/shells"
+            fi
+        else
+            _report_line FAIL "Fish shell (${admin_user})" "fish not installed"
+        fi
+    fi
 
     # --- Containers ---
     printf '\nContainers\n'
@@ -285,6 +315,19 @@ module_15_validation() {
         _report_line FAIL "Docker TCP socket closed" "port 2375/2376 listening"
     else
         _report_line OK "Docker TCP socket closed"
+    fi
+
+    if [[ -S /var/run/docker.sock ]]; then
+        local sock_mode sock_owner
+        sock_mode="$(stat -c '%a' /var/run/docker.sock 2>/dev/null || echo '')"
+        sock_owner="$(stat -c '%U:%G' /var/run/docker.sock 2>/dev/null || echo '')"
+        if (( (8#${sock_mode:-777} & 8#007) == 0 )) && [[ "$sock_owner" == "root:docker" ]]; then
+            _report_line OK "Docker socket permissions" "${sock_mode} ${sock_owner}"
+        else
+            _report_line FAIL "Docker socket permissions" "${sock_mode} ${sock_owner} (expected 660 root:docker)"
+        fi
+    else
+        _report_line SKIP "Docker socket permissions" "/var/run/docker.sock not present"
     fi
 
     if id "$admin_user" >/dev/null 2>&1 && id -nG "$admin_user" | tr ' ' '\n' | grep -Fxq "docker"; then

@@ -240,6 +240,9 @@ install_packages() {
 
     log_info "Installing packages: ${to_install[*]}"
     dnf install -y "${to_install[@]}"
+    if declare -f record_operation >/dev/null 2>&1; then
+        record_operation "package" "non-reversible" "Installed RPM packages: ${to_install[*]}"
+    fi
 }
 
 # Pure Bash template renderer replacing {{KEY}} placeholders with values.
@@ -362,6 +365,9 @@ enable_and_start_service() {
         log_debug "Service already active: ${svc}"
     else
         systemctl start "$svc"
+    fi
+    if declare -f record_operation >/dev/null 2>&1; then
+        record_operation "service" "partial" "Enabled and started systemd unit: ${svc}"
     fi
     log_ok "Service enabled and active: ${svc}"
 }

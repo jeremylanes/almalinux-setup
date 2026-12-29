@@ -53,6 +53,27 @@ verify_admin_not_in_docker_group() {
     return 0
 }
 
+# Verify Docker Unix socket has strict 0660 root:docker permissions (never world-accessible).
+verify_docker_socket_permissions() {
+    local sock="${1:-/var/run/docker.sock}"
+    if [[ ! -S "$sock" && ! -e "$sock" ]]; then
+        log_error "Docker socket not found: ${sock}"
+        return 1
+    fi
+    local mode owner_grp
+    mode="$(stat -c '%a' "$sock")"
+    owner_grp="$(stat -c '%U:%G' "$sock")"
+    if (( (8#${mode} & 8#007) != 0 )); then
+        log_error "CRITICAL: Docker socket ${sock} is world-accessible (mode=${mode}, expected 660)."
+        return 1
+    fi
+    if [[ "${EUID:-$(id -u)}" -eq 0 && "$owner_grp" != "root:docker" ]]; then
+        log_error "Unexpected Docker socket ownership on ${sock}: ${owner_grp} (expected root:docker)."
+        return 1
+    fi
+    return 0
+}
+
 module_13_containers() {
     log_section "Module 13: Containers (Docker Engine CE)"
 
@@ -138,8 +159,18 @@ module_13_containers() {
         verify_docker_no_tcp_exposure "$daemon_json" || return "$EXIT_VALIDATION"
         log_ok "Verified zero Docker TCP socket exposure."
 
+        verify_docker_socket_permissions "/var/run/docker.sock" || return "$EXIT_VALIDATION"
+        log_ok "Verified /var/run/docker.sock permissions (0660 root:docker)."
+
         verify_admin_not_in_docker_group "${ADMIN_USER:-lane}" || return "$EXIT_VALIDATION"
         log_ok "Verified '${ADMIN_USER:-lane}' is not in the root-equivalent 'docker' group."
+
+        # Generate native Docker + Compose V2 Fish completions if Fish is enabled
+        if [[ "${ENABLE_FISH_SHELL:-true}" == "true" && -f "${_SCRIPT_ROOT_13}/modules/12-tools.sh" ]]; then
+            # shellcheck source=./12-tools.sh
+            source "${_SCRIPT_ROOT_13}/modules/12-tools.sh"
+            generate_docker_fish_completions "${ADMIN_USER:-lane}"
+        fi
 
         if command -v nft >/dev/null 2>&1; then
             log_debug "Active nftables tables: $(nft list tables 2>/dev/null | tr '\n' '; ')"

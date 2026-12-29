@@ -2,8 +2,20 @@
 # shellcheck shell=bash
 set -Eeuo pipefail
 # =============================================================================
-# modules/06-firewall.sh: Strict allowlist firewalld (nftables) & socket audit
+# modules/06-firewall.sh: Exhaustive firewalld (nftables) audit & allowlist
 # =============================================================================
+
+_FW_KEPT_LOG=()
+_FW_REMOVED_LOG=()
+_FW_CONTROLLED_LOG=()
+_FW_LIMITATIONS_LOG=()
+
+_fw_reset_report_buffers() {
+    _FW_KEPT_LOG=()
+    _FW_REMOVED_LOG=()
+    _FW_CONTROLLED_LOG=()
+    _FW_LIMITATIONS_LOG=()
+}
 
 # Check whether an item exists in a bash array.
 _in_list() {
@@ -88,7 +100,7 @@ firewall_restore_backup() {
         log_error "No valid backup session provided for firewall restoration."
         return 1
     fi
-    local line orig_path
+    local orig_path
     while IFS=$'\t' read -r orig_path _; do
         if [[ "$orig_path" == /etc/firewalld/* ]]; then
             rollback_file "$orig_path" "$session_dir"
@@ -98,9 +110,110 @@ firewall_restore_backup() {
     log_ok "Restored firewalld configuration from ${session_dir}."
 }
 
+# Audit ALL active zones, interfaces, rich rules, direct rules, policies, and
+# external nftables tables without blindly breaking VPS or Docker networking.
+firewall_audit_extended_state() {
+    local default_zone="$1"
+
+    # 1. Active zones & interface bindings
+    local active_zones_raw
+    active_zones_raw="$(firewall-cmd --get-active-zones 2>/dev/null || true)"
+    if [[ -n "$active_zones_raw" ]]; then
+        local zline current_z=""
+        while IFS= read -r zline; do
+            if [[ "$zline" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+                current_z="$zline"
+                if [[ "$current_z" == "$default_zone" || "$current_z" == "docker" ]]; then
+                    _FW_KEPT_LOG+=("active-zone: ${current_z}")
+                else
+                    log_warn "Unexpected active firewalld zone detected: '${current_z}' (review manually; not deleted automatically to avoid severing VPS management/VLAN interfaces)."
+                    _FW_CONTROLLED_LOG+=("non-default active-zone (review required): ${current_z}")
+                    _FW_LIMITATIONS_LOG+=("Zone '${current_z}' has bound interfaces/sources outside default zone '${default_zone}'; reconcile manually if unused.")
+                fi
+            elif [[ -n "$current_z" && "$zline" =~ interfaces:|sources: ]]; then
+                _FW_CONTROLLED_LOG+=("zone '${current_z}' binding: ${zline#"${zline%%[![:space:]]*}"}")
+            fi
+        done <<<"$active_zones_raw"
+    fi
+
+    # 2. Rich rules (permanent and runtime) on default zone
+    local rr
+    while IFS= read -r rr; do
+        [[ -z "$rr" ]] && continue
+        if [[ "$rr" == *"reject"* || "$rr" == *"drop"* ]]; then
+            _FW_CONTROLLED_LOG+=("permanent rich-rule (deny/ban kept): ${rr}")
+        elif [[ "${FIREWALL_PRUNE_UNKNOWN_RICH_RULES:-false}" == "true" ]]; then
+            firewall-cmd --permanent --zone="$default_zone" --remove-rich-rule="$rr" >/dev/null
+            log_warn "Removed unauthorized permanent rich-rule: ${rr}"
+            _FW_REMOVED_LOG+=("permanent rich-rule: ${rr}")
+        else
+            log_warn "Permanent rich-rule present in zone '${default_zone}' (kept for review; set FIREWALL_PRUNE_UNKNOWN_RICH_RULES=true to prune): ${rr}"
+            _FW_CONTROLLED_LOG+=("permanent rich-rule (review required): ${rr}")
+            _FW_LIMITATIONS_LOG+=("Permanent rich-rule not auto-pruned: ${rr}")
+        fi
+    done < <(firewall-cmd --permanent --zone="$default_zone" --list-rich-rules 2>/dev/null || true)
+
+    while IFS= read -r rr; do
+        [[ -z "$rr" ]] && continue
+        _FW_CONTROLLED_LOG+=("runtime rich-rule (e.g., fail2ban): ${rr}")
+    done < <(firewall-cmd --zone="$default_zone" --list-rich-rules 2>/dev/null || true)
+
+    # 3. Direct rules (deprecated on AlmaLinux 10; audit & report explicitly)
+    local direct_rules
+    direct_rules="$(firewall-cmd --direct --get-all-rules 2>/dev/null || true)"
+    if [[ -n "$direct_rules" ]]; then
+        log_warn "Deprecated firewalld --direct rules detected (not flushed automatically to avoid breaking active VPN/container rules):"
+        while IFS= read -r rr; do
+            [[ -z "$rr" ]] && continue
+            _FW_CONTROLLED_LOG+=("direct-rule (deprecated, review): ${rr}")
+        done <<<"$direct_rules"
+        _FW_LIMITATIONS_LOG+=("Deprecated firewalld --direct rules exist and bypass zone allowlists; migrate or remove manually.")
+    else
+        _FW_KEPT_LOG+=("direct-rules: none (clean)")
+    fi
+
+    # 4. Firewalld policies (e.g., docker-forwarding, allow-host-ipv6)
+    local policies_raw policies=() pol
+    policies_raw="$(firewall-cmd --get-policies 2>/dev/null || true)"
+    if [[ -n "$policies_raw" ]]; then
+        read -r -a policies <<<"$policies_raw"
+        for pol in "${policies[@]}"; do
+            [[ -z "$pol" ]] && continue
+            case "$pol" in
+                allow-host-ipv6|docker-forwarding)
+                    _FW_KEPT_LOG+=("firewalld policy (system/docker): ${pol}")
+                    ;;
+                *)
+                    log_info "Custom firewalld policy detected (kept under review): ${pol}"
+                    _FW_CONTROLLED_LOG+=("firewalld policy (review): ${pol}")
+                    ;;
+            esac
+        done
+    fi
+
+    # 5. External nftables tables outside firewalld
+    if command -v nft >/dev/null 2>&1; then
+        local tline
+        while IFS= read -r tline; do
+            [[ -z "$tline" ]] && continue
+            if [[ "$tline" == "table inet firewalld" ]]; then
+                _FW_KEPT_LOG+=("nftables: ${tline}")
+            elif [[ "$tline" == *"docker"* || "$tline" == "table ip filter" || "$tline" == "table ip nat" || "$tline" == "table ip6 filter" || "$tline" == "table ip6 nat" ]]; then
+                _FW_CONTROLLED_LOG+=("nftables (Docker/compat): ${tline}")
+                _FW_LIMITATIONS_LOG+=("Docker/netfilter table '${tline}' operates outside firewalld zone INPUT filtering; bind internal containers to 127.0.0.1.")
+            else
+                log_warn "External nftables table outside firewalld detected: ${tline}"
+                _FW_CONTROLLED_LOG+=("nftables (external, review): ${tline}")
+                _FW_LIMITATIONS_LOG+=("External nftables table '${tline}' is not managed by firewalld.")
+            fi
+        done < <(nft list tables 2>/dev/null || true)
+    fi
+}
+
 # Reconcile a firewalld zone against an explicit whitelist:
-# - Adds all missing allowed services and ports
-# - Removes every pre-existing unauthorized service, port, forward-port, and protocol
+# - Adds all missing allowed services, ports, and configured ICMP blocks
+# - Removes every pre-existing unauthorized service, port, source-port,
+#   forward-port, protocol, and unauthorized masquerade on default zone
 # - Never removes any detected active/target SSH port
 firewall_reconcile_zone() {
     local zone="$1"
@@ -110,11 +223,15 @@ firewall_reconcile_zone() {
 
     local allowed_services=()
     local allowed_ports=()
+    local allowed_icmp_blocks=()
     if [[ -n "$allowed_services_str" ]]; then
         read -r -a allowed_services <<<"$allowed_services_str"
     fi
     if [[ -n "$allowed_ports_str" ]]; then
         read -r -a allowed_ports <<<"$allowed_ports_str"
+    fi
+    if [[ -n "${FIREWALL_ICMP_BLOCKS:-}" ]]; then
+        read -r -a allowed_icmp_blocks <<<"${FIREWALL_ICMP_BLOCKS}"
     fi
 
     local changed=0
@@ -125,8 +242,10 @@ firewall_reconcile_zone() {
     if [[ "$current_target" == "ACCEPT" || "$current_target" != "$target_policy" ]]; then
         firewall-cmd --permanent --zone="$zone" --set-target="$target_policy" >/dev/null
         log_ok "Set zone '${zone}' target to '${target_policy}' (was '${current_target}')."
+        _FW_REMOVED_LOG+=("permissive target '${current_target}' replaced by '${target_policy}'")
         changed=1
     fi
+    _FW_KEPT_LOG+=("zone '${zone}' target: ${target_policy}")
 
     # 1. Add missing whitelisted services FIRST (ensures SSH stays open before any removal)
     local svc
@@ -137,6 +256,7 @@ firewall_reconcile_zone() {
             log_ok "Allowed whitelisted service '${svc}' in zone '${zone}'."
             changed=1
         fi
+        _FW_KEPT_LOG+=("service: ${svc}")
     done
 
     # 2. Add missing whitelisted ports FIRST
@@ -152,6 +272,7 @@ firewall_reconcile_zone() {
             log_ok "Allowed whitelisted port '${port_spec}' in zone '${zone}'."
             changed=1
         fi
+        _FW_KEPT_LOG+=("port: ${port_spec}")
     done
 
     # 3. Remove ALL pre-existing unauthorized permanent services
@@ -163,6 +284,7 @@ firewall_reconcile_zone() {
             if ! _in_list "$svc" "${allowed_services[@]}"; then
                 firewall-cmd --permanent --zone="$zone" --remove-service="$svc" >/dev/null
                 log_warn "Removed unauthorized pre-existing service '${svc}' from zone '${zone}'."
+                _FW_REMOVED_LOG+=("service: ${svc}")
                 changed=1
             fi
         done
@@ -177,17 +299,32 @@ firewall_reconcile_zone() {
             if ! _in_list "$port_spec" "${allowed_ports[@]}"; then
                 firewall-cmd --permanent --zone="$zone" --remove-port="$port_spec" >/dev/null
                 log_warn "Removed unauthorized pre-existing port '${port_spec}' from zone '${zone}'."
+                _FW_REMOVED_LOG+=("port: ${port_spec}")
                 changed=1
             fi
         done
     fi
 
-    # 5. Remove unauthorized forward-ports and raw protocols
+    # 5. Remove unauthorized source-ports
+    local existing_sports_raw existing_sports=() sp
+    existing_sports_raw="$(firewall-cmd --permanent --zone="$zone" --list-source-ports 2>/dev/null || true)"
+    if [[ -n "$existing_sports_raw" ]]; then
+        read -r -a existing_sports <<<"$existing_sports_raw"
+        for sp in "${existing_sports[@]}"; do
+            firewall-cmd --permanent --zone="$zone" --remove-source-port="$sp" >/dev/null
+            log_warn "Removed unauthorized source-port '${sp}' from zone '${zone}'."
+            _FW_REMOVED_LOG+=("source-port: ${sp}")
+            changed=1
+        done
+    fi
+
+    # 6. Remove unauthorized forward-ports and raw protocols
     local fp
     while IFS= read -r fp; do
         [[ -z "$fp" ]] && continue
         firewall-cmd --permanent --zone="$zone" --remove-forward-port="$fp" >/dev/null
         log_warn "Removed unauthorized forward-port '${fp}' from zone '${zone}'."
+        _FW_REMOVED_LOG+=("forward-port: ${fp}")
         changed=1
     done < <(firewall-cmd --permanent --zone="$zone" --list-forward-ports 2>/dev/null || true)
 
@@ -198,18 +335,54 @@ firewall_reconcile_zone() {
         for proto in "${existing_protos[@]}"; do
             firewall-cmd --permanent --zone="$zone" --remove-protocol="$proto" >/dev/null
             log_warn "Removed unauthorized protocol '${proto}' from zone '${zone}'."
+            _FW_REMOVED_LOG+=("protocol: ${proto}")
             changed=1
         done
     fi
 
+    # 7. Masquerading policy on default zone (never touches docker zone)
+    if [[ "${FIREWALL_ALLOW_MASQUERADE:-false}" == "false" ]]; then
+        if firewall-cmd --permanent --zone="$zone" --query-masquerade >/dev/null 2>&1; then
+            firewall-cmd --permanent --zone="$zone" --remove-masquerade >/dev/null
+            log_warn "Disabled unauthorized masquerading on zone '${zone}'."
+            _FW_REMOVED_LOG+=("masquerade on zone '${zone}'")
+            changed=1
+        fi
+        _FW_KEPT_LOG+=("masquerade on zone '${zone}': disabled")
+    else
+        _FW_CONTROLLED_LOG+=("masquerade on zone '${zone}': allowed by config")
+    fi
+
+    # 8. ICMP blocks audit & reconciliation (default empty preserves PMTUD/NDP)
+    local icmp_raw existing_icmps=() ic
+    icmp_raw="$(firewall-cmd --permanent --zone="$zone" --list-icmp-blocks 2>/dev/null || true)"
+    if [[ -n "$icmp_raw" ]]; then
+        read -r -a existing_icmps <<<"$icmp_raw"
+        for ic in "${existing_icmps[@]}"; do
+            if ! _in_list "$ic" "${allowed_icmp_blocks[@]}"; then
+                _FW_CONTROLLED_LOG+=("existing icmp-block (kept): ${ic}")
+            fi
+        done
+    fi
+    for ic in "${allowed_icmp_blocks[@]}"; do
+        [[ -z "$ic" ]] && continue
+        if ! firewall-cmd --permanent --zone="$zone" --query-icmp-block="$ic" >/dev/null 2>&1; then
+            firewall-cmd --permanent --zone="$zone" --add-icmp-block="$ic" >/dev/null
+            changed=1
+        fi
+        _FW_KEPT_LOG+=("icmp-block: ${ic}")
+    done
+
     # Always reload when changes were applied OR if runtime differs from permanent
-    local rt_svcs perm_svcs rt_ports perm_ports
+    local rt_svcs perm_svcs rt_ports perm_ports rt_sports perm_sports
     rt_svcs="$(firewall-cmd --zone="$zone" --list-services 2>/dev/null || true)"
     perm_svcs="$(firewall-cmd --permanent --zone="$zone" --list-services 2>/dev/null || true)"
     rt_ports="$(firewall-cmd --zone="$zone" --list-ports 2>/dev/null || true)"
     perm_ports="$(firewall-cmd --permanent --zone="$zone" --list-ports 2>/dev/null || true)"
+    rt_sports="$(firewall-cmd --zone="$zone" --list-source-ports 2>/dev/null || true)"
+    perm_sports="$(firewall-cmd --permanent --zone="$zone" --list-source-ports 2>/dev/null || true)"
 
-    if [[ "$changed" -eq 1 || "$rt_svcs" != "$perm_svcs" || "$rt_ports" != "$perm_ports" ]]; then
+    if [[ "$changed" -eq 1 || "$rt_svcs" != "$perm_svcs" || "$rt_ports" != "$perm_ports" || "$rt_sports" != "$perm_sports" ]]; then
         firewall-cmd --reload >/dev/null
         log_ok "Reloaded firewalld so runtime and permanent rules match strictly."
     else
@@ -221,12 +394,59 @@ firewall_reconcile_zone() {
     perm_svcs="$(firewall-cmd --permanent --zone="$zone" --list-services 2>/dev/null || true)"
     rt_ports="$(firewall-cmd --zone="$zone" --list-ports 2>/dev/null || true)"
     perm_ports="$(firewall-cmd --permanent --zone="$zone" --list-ports 2>/dev/null || true)"
-    if [[ "$rt_svcs" != "$perm_svcs" || "$rt_ports" != "$perm_ports" ]]; then
+    rt_sports="$(firewall-cmd --zone="$zone" --list-source-ports 2>/dev/null || true)"
+    perm_sports="$(firewall-cmd --permanent --zone="$zone" --list-source-ports 2>/dev/null || true)"
+    if [[ "$rt_svcs" != "$perm_svcs" || "$rt_ports" != "$perm_ports" || "$rt_sports" != "$perm_sports" ]]; then
         log_error "Runtime/permanent firewalld drift detected after reload!"
         return "$EXIT_VALIDATION"
     fi
 
     return 0
+}
+
+_write_firewall_audit_report() {
+    local zone="$1"
+    local report_file="${FIREWALL_AUDIT_REPORT:-/var/log/security/firewall-audit-report.txt}"
+    local tmp_rep
+    tmp_rep="$(mktemp)"
+    register_temp_path "$tmp_rep"
+
+    {
+        printf '================================================================================\n'
+        printf 'ALMALINUX-SETUP FIREWALL AUDIT & RECONCILIATION REPORT\n'
+        printf 'Generated UTC : %s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+        printf 'Default Zone  : %s\n' "$zone"
+        printf '================================================================================\n\n'
+        printf '1. Rules Kept / Allowed\n'
+        if [[ "${#_FW_KEPT_LOG[@]}" -gt 0 ]]; then
+            printf '  - %s\n' "${_FW_KEPT_LOG[@]}"
+        else
+            printf '  - None\n'
+        fi
+        printf '\n2. Unauthorized Rules Removed\n'
+        if [[ "${#_FW_REMOVED_LOG[@]}" -gt 0 ]]; then
+            printf '  - %s\n' "${_FW_REMOVED_LOG[@]}"
+        else
+            printf '  - None (zone was already clean)\n'
+        fi
+        printf '\n3. Rules Preserved Under Explicit Control / Manual Review\n'
+        if [[ "${#_FW_CONTROLLED_LOG[@]}" -gt 0 ]]; then
+            printf '  - %s\n' "${_FW_CONTROLLED_LOG[@]}"
+        else
+            printf '  - None\n'
+        fi
+        printf '\n4. Known Security Limitations (Must Be Verified Externally)\n'
+        printf '  - firewalld alone does NOT guarantee filtering of Docker containers bound to 0.0.0.0.\n'
+        printf '  - Confirm real external exposure with: nmap -Pn -sT -p 1-65535 <server-ip>\n'
+        if [[ "${#_FW_LIMITATIONS_LOG[@]}" -gt 0 ]]; then
+            printf '  - %s\n' "${_FW_LIMITATIONS_LOG[@]}"
+        fi
+        printf '================================================================================\n'
+    } >"$tmp_rep"
+
+    write_file_atomic "$tmp_rep" "$report_file" 0640 root:root
+    rm -f "$tmp_rep"
+    log_ok "Firewall audit report written to ${report_file}."
 }
 
 # Modular helper functions for future port/service management
@@ -271,9 +491,6 @@ _audit_nftables_and_sockets() {
             log_error "Expected nftables 'table inet firewalld' is missing!"
             return "$EXIT_VALIDATION"
         fi
-        if printf '%s\n' "$tables" | grep -Eq 'docker'; then
-            log_info "Detected Docker netfilter/nftables ruleset alongside firewalld."
-        fi
     fi
 
     # Verify forbidden sensitive ports are NOT open in firewalld
@@ -306,6 +523,7 @@ _audit_nftables_and_sockets() {
                     ;;
                 5432|6379)
                     log_warn "Sensitive database/cache port ${port} is bound on non-loopback address (${addr}). Bind to 127.0.0.1 or private container network."
+                    _FW_LIMITATIONS_LOG+=("Sensitive port ${port} listening on ${addr}.")
                     ;;
             esac
         done < <(ss -tulpnH 2>/dev/null || true)
@@ -328,6 +546,7 @@ _module_06_check_docker_interaction() {
 
 module_06_firewall() {
     log_section "Module 06: Firewall (firewalld / nftables)"
+    _fw_reset_report_buffers
 
     install_packages firewalld nftables
     enable_and_start_service firewalld
@@ -381,7 +600,7 @@ module_06_firewall() {
     fi
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        log_dryrun "Would back up /etc/firewalld/, reconcile zone='${zone}' (target=${target_policy}), allow services='${allowed_services[*]}', allow ports='${allowed_ports[*]}', and remove all unauthorized openings."
+        log_dryrun "Would back up /etc/firewalld/, audit all zones/rich-rules/direct-rules/policies/nftables, reconcile zone='${zone}' (target=${target_policy}), allow services='${allowed_services[*]}', allow ports='${allowed_ports[*]}', and write firewall audit report."
         _module_06_check_docker_interaction
         return 0
     fi
@@ -401,10 +620,6 @@ module_06_firewall() {
     # Back up existing firewalld config and snapshot rulesets before modification
     _backup_firewall_state
 
-    # Audit active zones before changing rules
-    log_info "Active firewalld zones before reconciliation:"
-    firewall-cmd --get-active-zones 2>/dev/null | sed 's/^/  /' || true
-
     firewall-cmd --set-default-zone="$zone" >/dev/null
     firewall_reconcile_zone "$zone" "$target_policy" "${allowed_services[*]}" "${allowed_ports[*]}" || {
         log_error "Firewall reconciliation failed; restoring pre-change backup."
@@ -412,12 +627,18 @@ module_06_firewall() {
         return "$EXIT_VALIDATION"
     }
 
+    firewall_audit_extended_state "$zone"
     _audit_nftables_and_sockets "$zone" || return "$EXIT_VALIDATION"
     _module_06_check_docker_interaction
+    _write_firewall_audit_report "$zone"
 
-    log_info "Active firewalld configuration after strict reconciliation:"
+    if declare -f record_operation >/dev/null 2>&1; then
+        record_operation "firewall" "partial" "Reconciled firewalld zone '${zone}' (target=${target_policy}, services=${allowed_services[*]}, ports=${allowed_ports[*]})"
+    fi
+
+    log_info "Active firewalld configuration after reconciliation:"
     firewall-cmd --zone="$zone" --list-all | sed 's/^/  /'
-    log_info "External verification recommended: run 'nmap -Pn -sT <server-ip>' from an external host to confirm only allowed ports are reachable."
+    log_info "External verification required: run 'nmap -Pn -sT -p 1-65535 <server-ip>' from an external host."
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

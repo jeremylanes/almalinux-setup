@@ -439,15 +439,20 @@ module_03_users() {
 
     if ! id "$admin_user" >/dev/null 2>&1; then
         run_cmd useradd -m -s /bin/bash -U "$admin_user"
+        if declare -f record_operation >/dev/null 2>&1; then
+            record_operation "user" "non-reversible" "Created admin user '${admin_user}' and personal group"
+        fi
         log_ok "Created admin user '${admin_user}'."
     else
         log_ok "Admin user '${admin_user}' already exists."
     fi
 
-    # Idempotently ensure shell and group memberships without unnecessary usermod calls
+    # Idempotently ensure shell and group memberships without reverting Fish on re-runs
     local current_shell=""
     current_shell="$(getent passwd "$admin_user" 2>/dev/null | cut -d: -f7 || true)"
-    if [[ "$current_shell" != "/bin/bash" ]]; then
+    if [[ "${ENABLE_FISH_SHELL:-true}" == "true" && "$current_shell" == */fish ]]; then
+        log_debug "Preserving Fish login shell (${current_shell}) for '${admin_user}'."
+    elif [[ "$current_shell" != "/bin/bash" ]]; then
         run_cmd usermod -s /bin/bash "$admin_user"
     fi
     local req_grp

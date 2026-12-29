@@ -99,23 +99,45 @@ verify_live_services_and_network() {
 
     # CLI tools & Git (ensure /usr/local/bin is in PATH under sudo secure_path)
     export PATH="/usr/local/sbin:/usr/local/bin:${PATH}"
-    local bins=(git nvim bat btop herdr rg fd fzf jq ncdu rsync tree lsof strace tcpdump chronyc)
+    local bins=(git nvim bat btop herdr fish rg fd fzf jq ncdu rsync tree lsof strace tcpdump chronyc)
     local b
     for b in "${bins[@]}"; do
         command -v "$b" >/dev/null 2>&1 || { log_error "Missing expected tool: ${b}"; return 1; }
     done
-    log_ok "All expected CLI tools and Git present."
+    log_ok "All expected CLI tools, Git, and Fish present."
+
+    # Scenario 10: Fish shell for lane, PATH deduplication, completions, sudo & Bash compat
+    local fish_bin
+    fish_bin="$(command -v fish)"
+    grep -Fxq "$fish_bin" /etc/shells || { log_error "Fish not listed in /etc/shells"; return 1; }
+    [[ "$(getent passwd lane | cut -d: -f7)" == "$fish_bin" ]] || { log_error "lane login shell is not ${fish_bin}"; return 1; }
+    fish -n /home/lane/.config/fish/config.fish || { log_error "lane config.fish syntax error"; return 1; }
+    local dup_paths
+    dup_paths="$(su - lane -c "printf '%s\n' \$PATH | sort | uniq -d | wc -l")"
+    [[ "${dup_paths// /}" == "0" ]] || { log_error "Duplicate PATH entries in lane Fish session"; return 1; }
+    su - lane -c "complete -C'git st' | grep -q status" || { log_error "Fish git completion failed"; return 1; }
+    su - lane -c "complete -C'systemctl res' | grep -q restart" || { log_error "Fish systemctl completion failed"; return 1; }
+    [[ -f /home/lane/.config/fish/completions/docker.fish ]] && fish -n /home/lane/.config/fish/completions/docker.fish
+    su - lane -c "sudo -n true" >/dev/null 2>&1 || log_warn "sudo requires password for lane (expected if ADMIN_SUDO_NOPASSWD=false)"
+    log_ok "Fish shell, PATH deduplication, completions, and Bash compatibility verified for lane."
+
+    # Docker socket permissions
+    local sock_mode sock_owner
+    sock_mode="$(stat -c '%a' /var/run/docker.sock)"
+    sock_owner="$(stat -c '%U:%G' /var/run/docker.sock)"
+    [[ "$sock_mode" == "660" && "$sock_owner" == "root:docker" ]] || { log_error "Bad docker.sock perms: ${sock_mode} ${sock_owner}"; return 1; }
+    log_ok "Docker socket permissions verified (660 root:docker)."
 
     # Full live validation report
     "${SCRIPT_DIR}/setup.sh" --report
 }
 
 if [[ "$POST_REBOOT" -eq 1 ]]; then
-    log_section "Scenario 7 & 8: Post-Reboot Persistence Verification"
+    log_section "Scenario 7, 8, 9 & 10: Post-Reboot Persistence, Fish & External Checks"
     verify_live_services_and_network
     log_ok "Post-reboot validation PASSED."
-    log_warn "Final manual checks from an EXTERNAL machine:"
-    log_warn "  1. ssh -v lane@<vm-ip>                         (must succeed with pubkey; check PQ KEX)"
+    log_warn "Final manual checks from an EXTERNAL machine (Scenario 9 & 10):"
+    log_warn "  1. ssh -v lane@<vm-ip>                         (must succeed with pubkey, open Fish shell, check PQ KEX)"
     log_warn "  2. ssh -o PubkeyAuthentication=no lane@<vm-ip> (must be rejected)"
     log_warn "  3. ssh root@<vm-ip>                            (must be rejected)"
     log_warn "  4. nmap -Pn -sT -p 1-65535 <vm-ip>             (only allowed ports open)"

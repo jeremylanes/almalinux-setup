@@ -80,8 +80,12 @@ mkdir -p "${FW_STATE}" "${TMP_DIR}/bin"
 printf 'ACCEPT\n' >"${FW_STATE}/perm_target"
 printf 'ssh\ncockpit\nmdns\npostgresql\n' >"${FW_STATE}/perm_services"
 printf '5432/tcp\n2375/tcp\n' >"${FW_STATE}/perm_ports"
+printf '4444/tcp\n' >"${FW_STATE}/perm_source_ports"
+printf 'yes\n' >"${FW_STATE}/perm_masquerade"
 printf 'ssh\ncockpit\nmdns\npostgresql\n' >"${FW_STATE}/rt_services"
 printf '5432/tcp\n2375/tcp\n9999/tcp\n' >"${FW_STATE}/rt_ports"
+printf '4444/tcp\n' >"${FW_STATE}/rt_source_ports"
+printf 'yes\n' >"${FW_STATE}/rt_masquerade"
 
 cat >"${TMP_DIR}/bin/firewall-cmd" <<'MOCKFW'
 #!/usr/bin/env bash
@@ -98,8 +102,17 @@ for a in "$@"; do
         --set-target=*) action="set-target"; arg="${a#*=}" ;;
         --list-services) action="list-services" ;;
         --list-ports) action="list-ports" ;;
+        --list-source-ports) action="list-source-ports" ;;
+        --remove-source-port=*) action="remove-source-port"; arg="${a#*=}" ;;
         --list-forward-ports) action="list-forward-ports" ;;
         --list-protocols) action="list-protocols" ;;
+        --list-icmp-blocks) action="list-icmp-blocks" ;;
+        --list-rich-rules) action="list-rich-rules" ;;
+        --get-active-zones) action="get-active-zones" ;;
+        --get-policies) action="get-policies" ;;
+        --get-all-rules) action="direct-rules" ;;
+        --query-masquerade) action="query-masquerade" ;;
+        --remove-masquerade) action="remove-masquerade" ;;
         --query-service=*) action="query-service"; arg="${a#*=}" ;;
         --add-service=*) action="add-service"; arg="${a#*=}" ;;
         --remove-service=*) action="remove-service"; arg="${a#*=}" ;;
@@ -108,18 +121,35 @@ for a in "$@"; do
         --remove-port=*) action="remove-port"; arg="${a#*=}" ;;
     esac
 done
-sf="${state}/rt_services"; pf="${state}/rt_ports"
-if [[ "$perm" -eq 1 ]]; then sf="${state}/perm_services"; pf="${state}/perm_ports"; fi
+sf="${state}/rt_services"; pf="${state}/rt_ports"; spf="${state}/rt_source_ports"; mf="${state}/rt_masquerade"
+if [[ "$perm" -eq 1 ]]; then sf="${state}/perm_services"; pf="${state}/perm_ports"; spf="${state}/perm_source_ports"; mf="${state}/perm_masquerade"; fi
 case "$action" in
     reload)
         cp "${state}/perm_services" "${state}/rt_services"
         cp "${state}/perm_ports" "${state}/rt_ports"
+        cp "${state}/perm_source_ports" "${state}/rt_source_ports"
+        cp "${state}/perm_masquerade" "${state}/rt_masquerade"
         ;;
     get-target) cat "${state}/perm_target" ;;
     set-target) printf '%s\n' "$arg" >"${state}/perm_target" ;;
     list-services) tr '\n' ' ' <"$sf" | sed 's/ $//'; echo ;;
     list-ports) tr '\n' ' ' <"$pf" | sed 's/ $//'; echo ;;
-    list-forward-ports|list-protocols) ;;
+    list-source-ports) tr '\n' ' ' <"$spf" | sed 's/ $//'; echo ;;
+    remove-source-port) grep -Fxv "$arg" "$spf" >"${spf}.tmp" || true; mv "${spf}.tmp" "$spf" ;;
+    query-masquerade) grep -Fxq "yes" "$mf" ;;
+    remove-masquerade) printf 'no\n' >"$mf" ;;
+    list-forward-ports|list-protocols|list-icmp-blocks|direct-rules) ;;
+    list-rich-rules)
+        if [[ "$perm" -eq 1 ]]; then
+            printf 'rule family="ipv4" source address="198.51.100.2/32" accept\n'
+        fi
+        ;;
+    get-active-zones)
+        printf 'public\n  interfaces: eth0\ndocker\n  interfaces: docker0\n'
+        ;;
+    get-policies)
+        printf 'allow-host-ipv6 docker-forwarding\n'
+        ;;
     query-service) grep -Fxq "$arg" "$sf" ;;
     add-service) grep -Fxq "$arg" "$sf" || printf '%s\n' "$arg" >>"$sf" ;;
     remove-service) grep -Fxv "$arg" "$sf" >"${sf}.tmp" || true; mv "${sf}.tmp" "$sf" ;;
@@ -137,16 +167,21 @@ ORIG_PATH="$PATH"
 export PATH="${TMP_DIR}/bin:${ORIG_PATH}"
 export FW_STATE_DIR="${FW_STATE}"
 
+_fw_reset_report_buffers
 assert_ok "firewall_reconcile_zone succeeds" firewall_reconcile_zone "public" "default" "ssh http https" "2222/tcp"
 assert_eq "zone target tightened from ACCEPT to default" "default" "$(cat "${FW_STATE}/perm_target")"
 assert_fail "unauthorized service 'cockpit' removed" grep -Fxq "cockpit" "${FW_STATE}/rt_services"
 assert_fail "unauthorized service 'postgresql' removed" grep -Fxq "postgresql" "${FW_STATE}/rt_services"
 assert_fail "unauthorized port '5432/tcp' removed" grep -Fxq "5432/tcp" "${FW_STATE}/rt_ports"
 assert_fail "unauthorized port '2375/tcp' removed" grep -Fxq "2375/tcp" "${FW_STATE}/rt_ports"
+assert_fail "unauthorized source-port '4444/tcp' removed" grep -Fxq "4444/tcp" "${FW_STATE}/rt_source_ports"
+assert_eq "unauthorized masquerade disabled on public zone" "no" "$(cat "${FW_STATE}/rt_masquerade")"
 assert_fail "stale runtime-only port '9999/tcp' eliminated by reload" grep -Fxq "9999/tcp" "${FW_STATE}/rt_ports"
 assert_ok "allowed service 'ssh' preserved" grep -Fxq "ssh" "${FW_STATE}/rt_services"
 assert_ok "allowed service 'https' added" grep -Fxq "https" "${FW_STATE}/rt_services"
 assert_ok "allowed SSH port '2222/tcp' added" grep -Fxq "2222/tcp" "${FW_STATE}/rt_ports"
+assert_ok "firewall_audit_extended_state audits active zones, rich rules, policies" firewall_audit_extended_state "public"
+assert_ok "firewall audit recorded permanent rich-rule limitation" grep -Fq "Permanent rich-rule not auto-pruned" <<<"${_FW_LIMITATIONS_LOG[*]}"
 
 export PATH="${ORIG_PATH}"
 
@@ -224,12 +259,16 @@ assert_fail "simulated module failure exits non-zero and triggers ERR-trap rollb
     f1=\$(mktemp); printf 'CORRUPTED\n' >\"\$f1\"
     write_file_atomic \"\$f1\" '${RB_TARGET}' 0644 root:root
     write_file_atomic \"\$f1\" '${RB_NEW}' 0644 root:root
+    record_operation 'package' 'non-reversible' 'Installed RPM packages: sample-pkg'
     rm -f \"\$f1\"
     simulated_failing_module() { return 5; }
     simulated_failing_module
 "
 assert_eq "ERR-trap rollback restored modified file" "PRE_FAILURE_STATE" "$(cat "$RB_TARGET")"
 assert_fail "ERR-trap rollback deleted newly created file" test -e "$RB_NEW"
+RB_REPORT="$(find "${TMP_DIR}/rb-backups" -name 'rollback-report.txt' | head -n 1)"
+assert_ok "rollback generated structured rollback-report.txt" test -s "$RB_REPORT"
+assert_ok "rollback report lists non-reversible package operation" grep -Fq "Installed RPM packages: sample-pkg" "$RB_REPORT"
 
 printf '\n=== 5. Conditional Auditd Watch Path Filtering ===\n'
 # shellcheck source=../modules/09-audit.sh
@@ -268,6 +307,13 @@ printf '{"icc": false, "no-new-privileges": true}\n' >"$SAFE_DJ"
 printf '{"hosts": ["tcp://0.0.0.0:2375"]}\n' >"$BAD_DJ"
 assert_ok "accept hardened daemon.json without TCP listener" verify_docker_no_tcp_exposure "$SAFE_DJ"
 assert_fail "reject daemon.json exposing TCP 2375" verify_docker_no_tcp_exposure "$BAD_DJ"
+
+FAKE_SOCK="${TMP_DIR}/fake-docker.sock"
+touch "$FAKE_SOCK"
+chmod 0660 "$FAKE_SOCK"
+assert_ok "verify_docker_socket_permissions accepts mode 0660" verify_docker_socket_permissions "$FAKE_SOCK"
+chmod 0666 "$FAKE_SOCK"
+assert_fail "verify_docker_socket_permissions rejects world-accessible 0666" verify_docker_socket_permissions "$FAKE_SOCK"
 
 printf '\n=== 8. Identity SERVER_DOMAIN FQDN & Users RBAC Safety ===\n'
 # shellcheck source=../modules/02-identity.sh

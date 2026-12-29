@@ -2,7 +2,7 @@
 # shellcheck shell=bash
 set -Eeuo pipefail
 # =============================================================================
-# modules/12-tools.sh: System utilities, Herdr (SHA-256 verified), safe aliases
+# modules/12-tools.sh: System utilities, Herdr (SHA-256), Fish for admin user
 # =============================================================================
 
 _SCRIPT_ROOT_12="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -36,6 +36,165 @@ verify_binary_sha256() {
         return 1
     fi
     return 0
+}
+
+_validate_fish_syntax() {
+    local file="$1"
+    if command -v fish >/dev/null 2>&1; then
+        fish -n "$file" >/dev/null 2>&1
+        return $?
+    fi
+    return 0
+}
+
+# Generate official Docker + Compose V2 Fish completions for ADMIN_USER.
+# Callable from both 12-tools.sh and 13-containers.sh.
+generate_docker_fish_completions() {
+    local admin_user="${1:-${ADMIN_USER:-lane}}"
+    if [[ "${ENABLE_FISH_SHELL:-true}" != "true" ]]; then
+        return 0
+    fi
+    if ! command -v docker >/dev/null 2>&1 || ! command -v fish >/dev/null 2>&1; then
+        return 0
+    fi
+    if ! id "$admin_user" >/dev/null 2>&1 || [[ ! -d "/home/${admin_user}" ]]; then
+        return 0
+    fi
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        log_dryrun "Would generate Docker + Compose Fish completions in /home/${admin_user}/.config/fish/completions/docker.fish"
+        return 0
+    fi
+
+    local comp_dir="/home/${admin_user}/.config/fish/completions"
+    mkdir -p "$comp_dir"
+    chmod 0700 "$comp_dir"
+    chown "${admin_user}:${admin_user}" "$comp_dir"
+
+    local tmp_comp
+    tmp_comp="$(mktemp)"
+    register_temp_path "$tmp_comp"
+    if docker completion fish >"$tmp_comp" 2>/dev/null && [[ -s "$tmp_comp" ]]; then
+        write_file_atomic "$tmp_comp" "${comp_dir}/docker.fish" 0600 "${admin_user}:${admin_user}" _validate_fish_syntax
+        log_ok "Generated native Docker & Compose V2 Fish completions for '${admin_user}'."
+    else
+        log_warn "Installed Docker CLI does not support 'docker completion fish'; falling back to Fish built-in docker completions if present."
+    fi
+    rm -f "$tmp_comp"
+}
+
+# Configure Fish as the interactive login shell ONLY for ADMIN_USER (never root
+# or other system accounts; Bash remains the shell for all system scripts).
+_configure_fish_for_admin() {
+    if [[ "${ENABLE_FISH_SHELL:-true}" != "true" ]]; then
+        log_info "Fish shell setup disabled (ENABLE_FISH_SHELL=false)."
+        return 0
+    fi
+
+    local admin_user="${ADMIN_USER:-lane}"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        log_dryrun "Would verify fish binary, register in /etc/shells, set login shell for '${admin_user}' only, and deploy /home/${admin_user}/.config/fish/config.fish."
+        return 0
+    fi
+
+    local fish_bin
+    fish_bin="$(command -v fish 2>/dev/null || true)"
+    if [[ -z "$fish_bin" || ! -x "$fish_bin" ]]; then
+        log_error "Fish binary not found after package installation."
+        return "$EXIT_PREREQ"
+    fi
+    log_ok "Verified Fish binary path: ${fish_bin}"
+
+    # Register fish in /etc/shells if not already listed
+    if [[ -f /etc/shells ]]; then
+        if ! grep -Fxq "$fish_bin" /etc/shells; then
+            local tmp_sh
+            tmp_sh="$(mktemp)"
+            register_temp_path "$tmp_sh"
+            cp /etc/shells "$tmp_sh"
+            printf '%s\n' "$fish_bin" >>"$tmp_sh"
+            write_file_atomic "$tmp_sh" /etc/shells 0644 root:root
+            rm -f "$tmp_sh"
+            log_ok "Added ${fish_bin} to /etc/shells."
+        else
+            log_debug "${fish_bin} already present in /etc/shells."
+        fi
+    fi
+
+    if ! id "$admin_user" >/dev/null 2>&1; then
+        log_warn "Admin user '${admin_user}' does not exist yet; skipping per-user Fish configuration."
+        return 0
+    fi
+
+    # Set Fish as default login shell ONLY for ADMIN_USER (never root/system accounts)
+    local current_shell
+    current_shell="$(getent passwd "$admin_user" | cut -d: -f7 || true)"
+    if [[ "$current_shell" != "$fish_bin" ]]; then
+        usermod -s "$fish_bin" "$admin_user"
+        if declare -f record_operation >/dev/null 2>&1; then
+            record_operation "user" "partial" "Changed login shell of '${admin_user}' from '${current_shell}' to '${fish_bin}'"
+        fi
+        log_ok "Set default login shell of '${admin_user}' to ${fish_bin}."
+    else
+        log_ok "Login shell of '${admin_user}' already set to ${fish_bin}."
+    fi
+
+    # Deploy minimal, clean Fish configuration under /home/<admin>/.config/fish/
+    local cfg_root="/home/${admin_user}/.config"
+    local fish_dir="${cfg_root}/fish"
+    local comp_dir="${fish_dir}/completions"
+
+    mkdir -p "$cfg_root" "$fish_dir" "$comp_dir"
+    chmod 0750 "$cfg_root"
+    chmod 0700 "$fish_dir" "$comp_dir"
+    chown "${admin_user}:${admin_user}" "$cfg_root" "$fish_dir" "$comp_dir"
+
+    local tmp_fish
+    tmp_fish="$(mktemp)"
+    register_temp_path "$tmp_fish"
+    render_template "${_SCRIPT_ROOT_12}/templates/fish-config.fish" "$tmp_fish" \
+        "ADMIN_USER=${admin_user}"
+
+    write_file_atomic "$tmp_fish" "${fish_dir}/config.fish" 0600 "${admin_user}:${admin_user}" _validate_fish_syntax
+    rm -f "$tmp_fish"
+
+    generate_docker_fish_completions "$admin_user"
+
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -RF "$fish_dir" >/dev/null 2>&1 || true
+    fi
+
+    # Audit Fish completions (supports both Fish 3.x file-based and Fish 4.x embedded completions)
+    local comp_paths=(/usr/share/fish/completions /usr/share/fish/vendor_completions.d "$comp_dir")
+    local tool found_comp p probe
+    for tool in git systemctl journalctl dnf firewall-cmd docker; do
+        found_comp=0
+        for p in "${comp_paths[@]}"; do
+            if [[ -f "${p}/${tool}.fish" ]]; then
+                found_comp=1
+                break
+            fi
+        done
+        if [[ "$found_comp" -eq 0 ]]; then
+            case "$tool" in
+                git) probe="git st" ;;
+                systemctl) probe="systemctl res" ;;
+                journalctl) probe="journalctl --" ;;
+                dnf) probe="dnf in" ;;
+                firewall-cmd) probe="firewall-cmd --list" ;;
+                docker) probe="docker comp" ;;
+            esac
+            if env HOME="/home/${admin_user}" "$fish_bin" --no-config -c "complete -C'${probe}'" 2>/dev/null | grep -q .; then
+                found_comp=1
+            fi
+        fi
+        if [[ "$found_comp" -eq 1 ]]; then
+            log_ok "Fish completion available: ${tool}"
+        elif [[ "$tool" == "docker" ]] && ! command -v docker >/dev/null 2>&1; then
+            log_info "Fish completion for 'docker' will be generated during Module 13 (Containers)."
+        else
+            log_warn "Fish completion for '${tool}' not detected (depends on upstream/optional package)."
+        fi
+    done
 }
 
 _install_herdr() {
@@ -168,7 +327,7 @@ _install_herdr() {
 }
 
 module_12_tools() {
-    log_section "Module 12: System Tools & Herdr"
+    log_section "Module 12: System Tools, Herdr & Fish Shell"
 
     # Explicitly excludes htop, tmux, and zellij per project requirements.
     local requested_pkgs=(
@@ -196,6 +355,10 @@ module_12_tools() {
         iproute
         iputils
     )
+
+    if [[ "${ENABLE_FISH_SHELL:-true}" == "true" ]]; then
+        requested_pkgs+=(fish)
+    fi
 
     local installable=()
     local unavailable=()
@@ -226,10 +389,11 @@ module_12_tools() {
     fi
 
     _install_herdr
+    _configure_fish_for_admin
 
-    # Install non-destructive interactive aliases (does not shadow cat/grep)
+    # Install non-destructive interactive Bash aliases (does not shadow cat/grep)
     write_file_atomic "${_SCRIPT_ROOT_12}/templates/profile-aliases.sh" "/etc/profile.d/90-almalinux-setup-tools.sh" 0644 root:root
-    log_ok "Interactive shell aliases installed to /etc/profile.d/90-almalinux-setup-tools.sh."
+    log_ok "Interactive Bash shell aliases installed to /etc/profile.d/90-almalinux-setup-tools.sh."
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

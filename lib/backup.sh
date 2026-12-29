@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 # =============================================================================
-# lib/backup.sh: Pre-modification backups and manifest-driven rollback
+# lib/backup.sh: Pre-modification backups, operation ledger, and honest rollback
 # =============================================================================
 
 if [[ -n "${_ALMALINUX_SETUP_BACKUP_LOADED:-}" ]]; then
@@ -28,9 +28,33 @@ init_backup_session() {
     mkdir -p "${session_dir}/files"
     chmod 0700 "$session_dir" "${session_dir}/files"
     : >"${session_dir}/manifest.tsv"
-    chmod 0600 "${session_dir}/manifest.tsv"
+    : >"${session_dir}/operations.tsv"
+    chmod 0600 "${session_dir}/manifest.tsv" "${session_dir}/operations.tsv"
     BACKUP_SESSION_DIR="$session_dir"
     log_debug "Initialized backup session: ${BACKUP_SESSION_DIR}"
+}
+
+# Record a system operation in the session ledger with explicit reversibility.
+# Usage: record_operation <category> <reversible|partial|non-reversible> <description>
+record_operation() {
+    local category="$1"
+    local reversibility="$2"
+    shift 2
+    local description="$*"
+
+    if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+        return 0
+    fi
+    if [[ -z "${BACKUP_SESSION_DIR:-}" ]]; then
+        init_backup_session
+    fi
+    local ops_file="${BACKUP_SESSION_DIR}/operations.tsv"
+    local ts
+    ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    # Strip tabs/newlines to keep TSV clean
+    description="${description//$'\t'/ }"
+    description="${description//$'\n'/ }"
+    printf '%s\t%s\t%s\t%s\n' "$ts" "$category" "$reversibility" "$description" >>"$ops_file"
 }
 
 # Back up a file once per session (preserving its original pre-run state).
@@ -121,13 +145,69 @@ rollback_file() {
             # Non-fatal on non-SELinux test filesystems
             restorecon -F "$orig_path" >/dev/null 2>&1 || true
         fi
-        log_ok "Restored ${orig_path} from backup."
+        log_ok "Restored ${orig_path} (mode=${mode}, owner=${owner}:${group}) from backup."
     else
         if [[ -e "$orig_path" || -L "$orig_path" ]]; then
             rm -f "$orig_path"
             log_ok "Removed newly created file during rollback: ${orig_path}"
         fi
     fi
+}
+
+# Print and persist a transparent rollback report separating fully restored,
+# partially restored, non-reversible operations, and required human actions.
+_emit_rollback_report() {
+    local session_dir="$1"
+    local restored_list="$2"
+    local partial_list="$3"
+    local human_list="$4"
+
+    local ops_file="${session_dir}/operations.tsv"
+    local nonrev_lines=""
+    local partial_ops=""
+    if [[ -f "$ops_file" ]]; then
+        nonrev_lines="$(awk -F'\t' '$3 == "non-reversible" { printf "  - [%s] %s (%s)\n", $2, $4, $1 }' "$ops_file" || true)"
+        partial_ops="$(awk -F'\t' '$3 == "partial" { printf "  - [%s] %s (%s)\n", $2, $4, $1 }' "$ops_file" || true)"
+    fi
+
+    local report_file="${session_dir}/rollback-report.txt"
+    {
+        printf '================================================================================\n'
+        printf 'ALMALINUX-SETUP ROLLBACK REPORT\n'
+        printf 'Session       : %s\n' "$session_dir"
+        printf 'Generated UTC : %s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+        printf '================================================================================\n\n'
+        printf '1. Restored Operations (Files, Permissions, Ownership, SELinux Contexts)\n'
+        if [[ -n "$restored_list" ]]; then
+            printf '%s\n' "$restored_list"
+        else
+            printf '  - None recorded in manifest.\n'
+        fi
+        printf '\n2. Partially Restored Operations (Service Reloads & Runtime State)\n'
+        if [[ -n "$partial_list" ]]; then
+            printf '%s\n' "$partial_list"
+        fi
+        if [[ -n "$partial_ops" ]]; then
+            printf '%s\n' "$partial_ops"
+        fi
+        if [[ -z "$partial_list" && -z "$partial_ops" ]]; then
+            printf '  - None.\n'
+        fi
+        printf '\n3. Non-Reversible Operations (Intentionally NOT Auto-Undone)\n'
+        printf '   Note: Packages are never auto-uninstalled to avoid breaking dependencies.\n'
+        if [[ -n "$nonrev_lines" ]]; then
+            printf '%s\n' "$nonrev_lines"
+        else
+            printf '  - None recorded in operation ledger.\n'
+        fi
+        printf '\n4. Human Verification / Intervention Required\n'
+        if [[ -n "$human_list" ]]; then
+            printf '%s\n' "$human_list"
+        else
+            printf '  - Verify active services and network state before closing your admin session.\n'
+        fi
+        printf '================================================================================\n'
+    } | tee "$report_file"
 }
 
 rollback_session() {
@@ -149,41 +229,70 @@ rollback_session() {
     done <"${session_dir}/manifest.tsv"
 
     local errors=0
-    local touched_ssh=0 touched_fw=0 touched_f2b=0 touched_rsyslog=0 touched_sysctl=0
-    local i orig_path
+    local touched_ssh=0 touched_fw=0 touched_f2b=0 touched_rsyslog=0 touched_sysctl=0 touched_audit=0
+    local restored_list="" partial_list="" human_list=""
+    local i orig_path existed
     for (( i=${#lines[@]}-1; i>=0; i-- )); do
-        IFS=$'\t' read -r orig_path _ <<<"${lines[$i]}"
+        IFS=$'\t' read -r orig_path _ _ _ _ existed <<<"${lines[$i]}"
         if ! rollback_file "$orig_path" "$session_dir"; then
             errors=1
         else
+            if [[ "$existed" == "1" ]]; then
+                restored_list+="  - Restored file: ${orig_path}"$'\n'
+            else
+                restored_list+="  - Removed created file: ${orig_path}"$'\n'
+            fi
             case "$orig_path" in
                 /etc/ssh/*) touched_ssh=1 ;;
                 /etc/firewalld/*) touched_fw=1 ;;
                 /etc/fail2ban/*) touched_f2b=1 ;;
                 /etc/rsyslog*) touched_rsyslog=1 ;;
                 /etc/sysctl.d/*) touched_sysctl=1 ;;
+                /etc/audit/*) touched_audit=1 ;;
             esac
         fi
     done
 
     # Safely reload affected critical daemons on a live root host
     if [[ "${EUID:-$(id -u)}" -eq 0 && "$errors" -eq 0 ]]; then
-        if [[ "$touched_ssh" -eq 1 ]] && command -v sshd >/dev/null 2>&1 && sshd -t >/dev/null 2>&1; then
-            systemctl reload sshd >/dev/null 2>&1 || log_warn "Could not reload sshd after rollback."
+        if [[ "$touched_ssh" -eq 1 ]] && command -v sshd >/dev/null 2>&1; then
+            if sshd -t >/dev/null 2>&1; then
+                systemctl reload sshd >/dev/null 2>&1 && partial_list+="  - Reloaded sshd after sshd -t validation"$'\n' \
+                    || human_list+="  - Manually verify and reload sshd (sudo sshd -t && sudo systemctl reload sshd)"$'\n'
+            else
+                human_list+="  - sshd -t failed after rollback; inspect /etc/ssh/sshd_config.d/ immediately"$'\n'
+            fi
         fi
         if [[ "$touched_fw" -eq 1 ]] && command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-            firewall-cmd --reload >/dev/null 2>&1 || log_warn "Could not reload firewalld after rollback."
+            if firewall-cmd --reload >/dev/null 2>&1; then
+                partial_list+="  - Reloaded firewalld from restored /etc/firewalld/ XML files"$'\n'
+            else
+                human_list+="  - Manually verify firewalld and nftables rules (sudo firewall-cmd --list-all && sudo nft list ruleset)"$'\n'
+            fi
+        fi
+        if [[ "$touched_audit" -eq 1 ]] && command -v augenrules >/dev/null 2>&1 && systemctl is-active --quiet auditd 2>/dev/null; then
+            if augenrules --load >/dev/null 2>&1; then
+                partial_list+="  - Reloaded auditd rules via augenrules --load"$'\n'
+            else
+                human_list+="  - Inspect /etc/audit/rules.d/ and reload audit rules manually"$'\n'
+            fi
         fi
         if [[ "$touched_f2b" -eq 1 ]] && systemctl is-active --quiet fail2ban 2>/dev/null; then
-            systemctl restart fail2ban >/dev/null 2>&1 || log_warn "Could not restart fail2ban after rollback."
+            systemctl restart fail2ban >/dev/null 2>&1 && partial_list+="  - Restarted fail2ban"$'\n' \
+                || human_list+="  - Manually restart fail2ban"$'\n'
         fi
         if [[ "$touched_rsyslog" -eq 1 ]] && systemctl is-active --quiet rsyslog 2>/dev/null; then
-            systemctl restart rsyslog >/dev/null 2>&1 || log_warn "Could not restart rsyslog after rollback."
+            systemctl restart rsyslog >/dev/null 2>&1 && partial_list+="  - Restarted rsyslog"$'\n' \
+                || human_list+="  - Manually restart rsyslog"$'\n'
         fi
         if [[ "$touched_sysctl" -eq 1 ]] && command -v sysctl >/dev/null 2>&1; then
-            sysctl --system >/dev/null 2>&1 || log_warn "Could not reapply sysctl after rollback."
+            sysctl --system >/dev/null 2>&1 && partial_list+="  - Reapplied sysctl --system"$'\n' \
+                || human_list+="  - Manually verify sysctl parameters"$'\n'
         fi
     fi
+
+    human_list+="  - Review installed RPM packages, created users/groups, SELinux fcontext rules, and live network connections if a full reset is needed."$'\n'
+    _emit_rollback_report "$session_dir" "${restored_list%$'\n'}" "${partial_list%$'\n'}" "${human_list%$'\n'}"
 
     [[ "$errors" -eq 0 ]]
 }

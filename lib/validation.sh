@@ -283,6 +283,11 @@ validate_all_configs() {
         errors=1
     fi
 
+    if ! validate_bool "${ENABLE_FISH_SHELL:-true}"; then
+        log_error "ENABLE_FISH_SHELL must be 'true' or 'false'."
+        errors=1
+    fi
+
     case "${FIREWALL_ZONE_TARGET:-default}" in
         default|DROP) ;;
         *)
@@ -293,6 +298,16 @@ validate_all_configs() {
 
     if ! validate_bool "${FIREWALL_ALLOW_DHCPV6:-false}"; then
         log_error "FIREWALL_ALLOW_DHCPV6 must be 'true' or 'false'."
+        errors=1
+    fi
+
+    if ! validate_bool "${FIREWALL_ALLOW_MASQUERADE:-false}"; then
+        log_error "FIREWALL_ALLOW_MASQUERADE must be 'true' or 'false'."
+        errors=1
+    fi
+
+    if ! validate_bool "${FIREWALL_PRUNE_UNKNOWN_RICH_RULES:-false}"; then
+        log_error "FIREWALL_PRUNE_UNKNOWN_RICH_RULES must be 'true' or 'false'."
         errors=1
     fi
 

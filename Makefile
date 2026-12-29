@@ -20,12 +20,17 @@ lint: ## Run bash syntax checks (and shellcheck if installed)
 		echo "shellcheck not installed; skipped static lint."; \
 	fi
 	@bash -n templates/profile-aliases.sh
+	@if command -v fish >/dev/null 2>&1; then \
+		echo "Running fish -n syntax check on templates/fish-config.fish..."; \
+		fish -n templates/fish-config.fish; \
+	fi
 	@echo "Lint checks passed."
 
-test: ## Run automated configuration, idempotency, and security tests
+test: ## Run automated configuration, idempotency, security, and Fish tests
 	@bash tests/test-config.sh
 	@bash tests/test-idempotency.sh
 	@bash tests/test-security.sh
+	@bash tests/test-fish.sh
 
 test-vm: ## Show command to run live 8-scenario test suite on AlmaLinux 10 VM
 	@echo "Run on a fresh AlmaLinux 10 test VM:"
