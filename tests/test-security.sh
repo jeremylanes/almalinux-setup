@@ -300,10 +300,12 @@ awk -v cmd="/usr/local/bin/app" '
 assert_fail "exact revoke removes /usr/local/bin/app" grep -Fqx "app ALL=(root) NOEXEC: /usr/local/bin/app" "${SAMPLE_SUDO}.out"
 assert_ok "exact revoke preserves /usr/local/bin/app-reload" grep -Fqx "app ALL=(root) NOEXEC: /usr/local/bin/app-reload" "${SAMPLE_SUDO}.out"
 
-printf '\n=== 9. Interactive SSH Public Key Prompt (Retry & Rejection) ===\n'
+printf '\n=== 9. Interactive SSH Public Key Prompt (Retry, Default & Rejection) ===\n'
 PROMPT_KEY_LINE="$(cat "${FAKE_HOME}/.ssh/authorized_keys")"
 PROMPT_RESULT="$(printf 'ssh-ed25519 AAAA...\n%s\n' "$PROMPT_KEY_LINE" | prompt_for_ssh_pubkey "lane" 3 2>/dev/null)"
 assert_eq "prompt_for_ssh_pubkey retries after malformed key and accepts valid key" "$PROMPT_KEY_LINE" "$PROMPT_RESULT"
+PROMPT_DEFAULT_RESULT="$(printf '\n' | prompt_for_ssh_pubkey "lane" 2 "$PROMPT_KEY_LINE" "/root/.ssh/authorized_keys" 2>/dev/null)"
+assert_eq "prompt_for_ssh_pubkey accepts Enter to reuse detected default key" "$PROMPT_KEY_LINE" "$PROMPT_DEFAULT_RESULT"
 assert_fail "prompt_for_ssh_pubkey rejects private key and fails on exhaustion" bash -c "
     source '${SCRIPT_DIR}/lib/logging.sh'
     source '${SCRIPT_DIR}/lib/validation.sh'

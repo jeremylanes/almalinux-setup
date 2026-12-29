@@ -218,23 +218,69 @@ revoke_sudo_command() {
 
 # Internal helpers ------------------------------------------------------------
 
+# Detect an existing valid SSH public key already authorized on the current
+# server (e.g., /root/.ssh/authorized_keys or invoking SUDO_USER) to offer as
+# a safe default when pressing Enter interactively.
+_detect_default_ssh_pubkey() {
+    local files=()
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && -s "/home/${SUDO_USER}/.ssh/authorized_keys" ]]; then
+        files+=("/home/${SUDO_USER}/.ssh/authorized_keys")
+    fi
+    if [[ -s "/root/.ssh/authorized_keys" ]]; then
+        files+=("/root/.ssh/authorized_keys")
+    fi
+
+    local f line
+    for f in "${files[@]}"; do
+        line="$(tr -d '\r' <"$f" | grep -vE '^[[:space:]]*(#|$)' | head -n 1 || true)"
+        if [[ -n "$line" ]] && validate_ssh_pubkey "$line" 2>/dev/null; then
+            printf '%s\t%s' "$f" "$line"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Interactively prompt the operator for a valid SSH public key (or file path)
 # with retry loop so a copy-paste mistake never aborts or triggers a rollback.
+# Optional 3rd arg: default public key offered when pressing Enter.
 prompt_for_ssh_pubkey() {
     local admin_user="$1"
     local max_attempts="${2:-5}"
+    local default_key="${3:-}"
+    local default_source="${4:-}"
     local attempt=0
     local raw_input=""
     local candidate=""
 
+    if [[ -z "$default_key" && "${EUID:-$(id -u)}" -eq 0 ]]; then
+        local detected=""
+        if detected="$(_detect_default_ssh_pubkey)"; then
+            default_source="${detected%%$'\t'*}"
+            default_key="${detected#*$'\t'}"
+        fi
+    fi
+
     printf '\n' >&2
     printf 'SSH public key required for admin user '\''%s'\'' (key-only SSH access).\n' "$admin_user" >&2
-    printf 'On your local machine, run: cat ~/.ssh/id_ed25519.pub\n' >&2
-    printf 'Paste the full public key line below (or enter a file path on this server):\n' >&2
+    if [[ -n "$default_key" ]]; then
+        local key_type key_comment
+        key_type="$(awk '{print $1}' <<<"$default_key")"
+        key_comment="$(awk '{print $3}' <<<"$default_key")"
+        printf 'Detected valid key%s: %s %s\n' "${default_source:+ in ${default_source}}" "$key_type" "${key_comment:-(no comment)}" >&2
+        printf 'Press Enter to reuse this key, or paste another public key / file path:\n' >&2
+    else
+        printf 'On your local machine, run: cat ~/.ssh/id_ed25519.pub\n' >&2
+        printf 'Paste the full public key line below (or enter a file path on this server):\n' >&2
+    fi
 
     while (( attempt < max_attempts )); do
         attempt=$((attempt + 1))
-        if ! read -r -p "SSH public key for ${admin_user}: " raw_input; then
+        local prompt_text="SSH public key for ${admin_user}: "
+        if [[ -n "$default_key" ]]; then
+            prompt_text="SSH public key for ${admin_user} [Enter to reuse detected key]: "
+        fi
+        if ! read -r -p "$prompt_text" raw_input; then
             log_error "End of input while waiting for SSH public key."
             return 1
         fi
@@ -243,6 +289,10 @@ prompt_for_ssh_pubkey() {
         raw_input="${raw_input%"${raw_input##*[![:space:]]}"}"
 
         if [[ -z "$raw_input" ]]; then
+            if [[ -n "$default_key" ]] && validate_ssh_pubkey "$default_key"; then
+                printf '%s' "$default_key"
+                return 0
+            fi
             log_warn "Empty input (attempt ${attempt}/${max_attempts}). Paste the full ssh-ed25519 line."
             continue
         fi

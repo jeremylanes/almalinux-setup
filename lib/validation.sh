@@ -258,6 +258,11 @@ validate_all_configs() {
         errors=1
     fi
 
+    if [[ -n "${SERVER_DEFAULT_NAME:-}" ]] && ! validate_hostname "${SERVER_DEFAULT_NAME}"; then
+        log_error "Invalid SERVER_DEFAULT_NAME '${SERVER_DEFAULT_NAME}'. Use lowercase alphanumeric and hyphens only."
+        errors=1
+    fi
+
     if [[ -n "${SERVER_DOMAIN:-}" ]] && ! validate_fqdn "${SERVER_DOMAIN}"; then
         log_error "Invalid SERVER_DOMAIN '${SERVER_DOMAIN}'. Must be a valid lowercase DNS domain."
         errors=1

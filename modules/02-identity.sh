@@ -43,6 +43,7 @@ ensure_server_identity() {
             log_error "Server name is required (use --server-name <name> or set SERVER_NAME in config/server.conf)."
             return "$EXIT_VALIDATION"
         fi
+        local default_name="${SERVER_DEFAULT_NAME:-stark}"
         local attempt=0
         while true; do
             attempt=$((attempt + 1))
@@ -51,10 +52,13 @@ ensure_server_identity() {
                 return "$EXIT_VALIDATION"
             fi
             printf '\n' >&2
-            read -r -p "Server name (Marvel-inspired, lowercase letters/digits/hyphens, e.g. stark): " final_name
+            read -r -p "Server name (Marvel-inspired, lowercase letters/digits/hyphens) [${default_name}]: " final_name
             final_name="${final_name,,}"
             final_name="${final_name#"${final_name%%[![:space:]]*}"}"
             final_name="${final_name%"${final_name##*[![:space:]]}"}"
+            if [[ -z "$final_name" ]]; then
+                final_name="$default_name"
+            fi
             if validate_hostname "$final_name"; then
                 break
             fi
