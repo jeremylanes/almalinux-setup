@@ -230,7 +230,8 @@ _configure_fish_for_admin() {
         return 0
     fi
 
-    # Steps 3-6: Deploy modular Fish config, validate syntax (fish -n), verify permissions
+    # Steps 3-8: Deploy modular Fish config (backing up pre-existing files),
+    # install completions, validate syntax (fish -n), verify permissions & SELinux
     deploy_fish_user_config "$admin_user" "/home/${admin_user}" || return "$EXIT_VALIDATION"
     generate_docker_fish_completions "$admin_user"
 
@@ -239,35 +240,14 @@ _configure_fish_for_admin() {
         restorecon -RF "$fish_dir" >/dev/null 2>&1 || true
     fi
 
-    # Step 7 & 8: Save previous login shell and switch ONLY after all checks pass
-    local current_shell
-    current_shell="$(getent passwd "$admin_user" | cut -d: -f7 || true)"
-    if [[ "$current_shell" != "$fish_bin" ]]; then
-        record_shell_backup "$admin_user" "$current_shell"
-        if ! usermod -s "$fish_bin" "$admin_user"; then
-            log_error "usermod failed while setting login shell of '${admin_user}' to ${fish_bin}."
-            if [[ -n "$current_shell" && -x "$current_shell" ]] && grep -Fxq "$current_shell" /etc/shells; then
-                usermod -s "$current_shell" "$admin_user" >/dev/null 2>&1 || true
-            fi
-            return 1
-        fi
-        # Smoke-test Fish startup for ADMIN_USER; restore previous shell if broken
-        if ! su -s "$fish_bin" "$admin_user" -c "true" >/dev/null 2>&1; then
-            log_error "Fish login smoke test failed for '${admin_user}'; restoring previous shell '${current_shell}'."
-            if [[ -n "$current_shell" && -x "$current_shell" ]] && grep -Fxq "$current_shell" /etc/shells; then
-                usermod -s "$current_shell" "$admin_user" >/dev/null 2>&1 || true
-            fi
-            return "$EXIT_VALIDATION"
-        fi
-        if declare -f record_operation >/dev/null 2>&1; then
-            record_operation "user" "partial" "Changed login shell of '${admin_user}' from '${current_shell}' to '${fish_bin}' (reversible via shell-backup.tsv)"
-        fi
-        log_ok "Set default login shell of '${admin_user}' to ${fish_bin} (previous shell '${current_shell}' backed up)."
-    else
-        log_ok "Login shell of '${admin_user}' already set to ${fish_bin}."
+    # Step 9: Verify Fish starts cleanly for ADMIN_USER BEFORE changing login shell
+    if ! su -s "$fish_bin" "$admin_user" -c "true" >/dev/null 2>&1; then
+        log_error "Fish startup verification failed for '${admin_user}'; keeping existing login shell unchanged."
+        return "$EXIT_VALIDATION"
     fi
+    log_ok "Verified Fish starts cleanly for '${admin_user}' before shell switch."
 
-    # Audit Fish completions (supports both Fish 3.x file-based and Fish 4.x embedded completions)
+    # Step 10: Audit Fish commands & completions BEFORE changing login shell
     local comp_dir="${fish_dir}/completions"
     local comp_paths=(/usr/share/fish/completions /usr/share/fish/vendor_completions.d /etc/fish/completions "$comp_dir")
     local tool found_comp p probe
@@ -300,6 +280,35 @@ _configure_fish_for_admin() {
             log_warn "Fish completion for '${tool}' not detected (depends on upstream/optional package)."
         fi
     done
+
+    # Steps 11-13: Back up current shell, switch via usermod -s, verify with getent passwd
+    local current_shell
+    current_shell="$(getent passwd "$admin_user" | cut -d: -f7 || true)"
+    if [[ "$current_shell" != "$fish_bin" ]]; then
+        record_shell_backup "$admin_user" "$current_shell"
+        if ! usermod -s "$fish_bin" "$admin_user"; then
+            log_error "usermod failed while setting login shell of '${admin_user}' to ${fish_bin}."
+            if [[ -n "$current_shell" && -x "$current_shell" ]] && grep -Fxq "$current_shell" /etc/shells; then
+                usermod -s "$current_shell" "$admin_user" >/dev/null 2>&1 || true
+            fi
+            return 1
+        fi
+        local verified_shell
+        verified_shell="$(getent passwd "$admin_user" | cut -d: -f7 || true)"
+        if [[ "$verified_shell" != "$fish_bin" ]]; then
+            log_error "Login shell verification mismatch for '${admin_user}' (got '${verified_shell}', expected '${fish_bin}'); restoring '${current_shell}'."
+            if [[ -n "$current_shell" && -x "$current_shell" ]] && grep -Fxq "$current_shell" /etc/shells; then
+                usermod -s "$current_shell" "$admin_user" >/dev/null 2>&1 || true
+            fi
+            return "$EXIT_VALIDATION"
+        fi
+        if declare -f record_operation >/dev/null 2>&1; then
+            record_operation "user" "partial" "Changed login shell of '${admin_user}' from '${current_shell}' to '${fish_bin}' (reversible via shell-backup.tsv)"
+        fi
+        log_ok "Set and verified login shell of '${admin_user}' -> ${verified_shell} (previous '${current_shell}' backed up)."
+    else
+        log_ok "Login shell of '${admin_user}' already set to ${fish_bin}."
+    fi
 }
 
 _install_herdr() {

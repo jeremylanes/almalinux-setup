@@ -46,6 +46,13 @@ _module_01_configure_chrony() {
     fi
 
     install_packages chrony
+    if [[ "${CHRONY_USE_SYSTEM_POOL:-true}" == "true" && -f /etc/chrony.conf ]]; then
+        if grep -Eq '^[[:space:]]*(pool|server)[[:space:]]+' /etc/chrony.conf; then
+            log_ok "Verified distribution NTP pool/server directive in /etc/chrony.conf."
+        else
+            log_warn "No active pool/server directive found in /etc/chrony.conf; review NTP sources manually."
+        fi
+    fi
     enable_and_start_service chronyd
 
     if [[ "$DRY_RUN" -eq 0 ]] && command -v chronyc >/dev/null 2>&1; then

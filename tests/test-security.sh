@@ -82,10 +82,12 @@ printf 'ssh\ncockpit\nmdns\npostgresql\n' >"${FW_STATE}/perm_services"
 printf '5432/tcp\n2375/tcp\n' >"${FW_STATE}/perm_ports"
 printf '4444/tcp\n' >"${FW_STATE}/perm_source_ports"
 printf 'yes\n' >"${FW_STATE}/perm_masquerade"
+printf 'yes\n' >"${FW_STATE}/perm_icmp_inv"
 printf 'ssh\ncockpit\nmdns\npostgresql\n' >"${FW_STATE}/rt_services"
 printf '5432/tcp\n2375/tcp\n9999/tcp\n' >"${FW_STATE}/rt_ports"
 printf '4444/tcp\n' >"${FW_STATE}/rt_source_ports"
 printf 'yes\n' >"${FW_STATE}/rt_masquerade"
+printf 'yes\n' >"${FW_STATE}/rt_icmp_inv"
 
 cat >"${TMP_DIR}/bin/firewall-cmd" <<'MOCKFW'
 #!/usr/bin/env bash
@@ -107,9 +109,12 @@ for a in "$@"; do
         --list-forward-ports) action="list-forward-ports" ;;
         --list-protocols) action="list-protocols" ;;
         --list-icmp-blocks) action="list-icmp-blocks" ;;
+        --query-icmp-block-inversion) action="query-icmp-inv" ;;
+        --remove-icmp-block-inversion) action="remove-icmp-inv" ;;
         --list-rich-rules) action="list-rich-rules" ;;
         --list-sources) action="list-sources" ;;
         --zone=*) zname="${a#*=}" ;;
+        --get-zones) action="get-zones" ;;
         --get-active-zones) action="get-active-zones" ;;
         --get-policies) action="get-policies" ;;
         --get-all-rules) action="direct-rules" ;;
@@ -123,14 +128,15 @@ for a in "$@"; do
         --remove-port=*) action="remove-port"; arg="${a#*=}" ;;
     esac
 done
-sf="${state}/rt_services"; pf="${state}/rt_ports"; spf="${state}/rt_source_ports"; mf="${state}/rt_masquerade"
-if [[ "$perm" -eq 1 ]]; then sf="${state}/perm_services"; pf="${state}/perm_ports"; spf="${state}/perm_source_ports"; mf="${state}/perm_masquerade"; fi
+sf="${state}/rt_services"; pf="${state}/rt_ports"; spf="${state}/rt_source_ports"; mf="${state}/rt_masquerade"; ivf="${state}/rt_icmp_inv"
+if [[ "$perm" -eq 1 ]]; then sf="${state}/perm_services"; pf="${state}/perm_ports"; spf="${state}/perm_source_ports"; mf="${state}/perm_masquerade"; ivf="${state}/perm_icmp_inv"; fi
 case "$action" in
     reload)
         cp "${state}/perm_services" "${state}/rt_services"
         cp "${state}/perm_ports" "${state}/rt_ports"
         cp "${state}/perm_source_ports" "${state}/rt_source_ports"
         cp "${state}/perm_masquerade" "${state}/rt_masquerade"
+        cp "${state}/perm_icmp_inv" "${state}/rt_icmp_inv"
         ;;
     get-target) cat "${state}/perm_target" ;;
     set-target) printf '%s\n' "$arg" >"${state}/perm_target" ;;
@@ -140,6 +146,9 @@ case "$action" in
     remove-source-port) grep -Fxv "$arg" "$spf" >"${spf}.tmp" || true; mv "${spf}.tmp" "$spf" ;;
     query-masquerade) grep -Fxq "yes" "$mf" ;;
     remove-masquerade) printf 'no\n' >"$mf" ;;
+    query-icmp-inv) grep -Fxq "yes" "$ivf" ;;
+    remove-icmp-inv) printf 'no\n' >"$ivf" ;;
+    get-zones) printf 'public trusted docker\n' ;;
     list-forward-ports|list-protocols|list-icmp-blocks|direct-rules) ;;
     list-rich-rules)
         if [[ "$perm" -eq 1 ]]; then
@@ -183,13 +192,19 @@ assert_fail "unauthorized port '5432/tcp' removed" grep -Fxq "5432/tcp" "${FW_ST
 assert_fail "unauthorized port '2375/tcp' removed" grep -Fxq "2375/tcp" "${FW_STATE}/rt_ports"
 assert_fail "unauthorized source-port '4444/tcp' removed" grep -Fxq "4444/tcp" "${FW_STATE}/rt_source_ports"
 assert_eq "unauthorized masquerade disabled on public zone" "no" "$(cat "${FW_STATE}/rt_masquerade")"
+assert_eq "unexpected icmp-block-inversion disabled on public zone" "no" "$(cat "${FW_STATE}/rt_icmp_inv")"
 assert_fail "stale runtime-only port '9999/tcp' eliminated by reload" grep -Fxq "9999/tcp" "${FW_STATE}/rt_ports"
 assert_ok "allowed service 'ssh' preserved" grep -Fxq "ssh" "${FW_STATE}/rt_services"
 assert_ok "allowed service 'https' added" grep -Fxq "https" "${FW_STATE}/rt_services"
 assert_ok "allowed SSH port '2222/tcp' added" grep -Fxq "2222/tcp" "${FW_STATE}/rt_ports"
+assert_ok "firewall_add_port adds valid port 8443/tcp" firewall_add_port "8443/tcp" "public"
+assert_ok "firewall_add_port persisted 8443/tcp" grep -Fxq "8443/tcp" "${FW_STATE}/rt_ports"
+assert_ok "firewall_remove_port removes 8443/tcp" firewall_remove_port "8443/tcp" "public"
+assert_fail "firewall_remove_port removed 8443/tcp" grep -Fxq "8443/tcp" "${FW_STATE}/rt_ports"
 assert_ok "firewall_audit_extended_state audits active zones, sources, rich rules, policies" firewall_audit_extended_state "public"
 assert_ok "firewall audit recorded permanent rich-rule limitation" grep -Fq "Permanent rich-rule not auto-pruned" <<<"${_FW_LIMITATIONS_LOG[*]}"
 assert_ok "firewall audit recorded source-based zone precedence limitation" grep -Fq "Source bindings in zone 'trusted'" <<<"${_FW_LIMITATIONS_LOG[*]}"
+assert_ok "firewall audit recorded permanent non-default zone source binding" grep -Fq "Permanent zone 'trusted' source bindings" <<<"${_FW_LIMITATIONS_LOG[*]}"
 
 # Test primary network interface detection via mocked ip command
 cat >"${TMP_DIR}/bin/ip" <<'MOCKIP'
@@ -371,6 +386,9 @@ assert_eq "existing FQDN hostname preserved on re-run" "shuri.prod.internal" "$(
 
 assert_fail "create_user rejects privileged group 'wheel'" create_user "app-bot" "" "wheel" "false"
 assert_fail "create_user rejects root-equivalent group 'docker'" create_user "app-bot" "" "docker" "false"
+assert_fail "remove_user refuses protected account 'root'" remove_user "root" "false"
+assert_fail "remove_user refuses protected admin 'lane'" ADMIN_USER="lane" remove_user "lane" "false"
+assert_fail "grant_sudo_command rejects unsafe binary /bin/bash" grant_sudo_command "app-bot" "/bin/bash"
 
 # Exact-match revoke test using awk logic directly against sample sudoers file
 SAMPLE_SUDO="${TMP_DIR}/sample-sudoers"

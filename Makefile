@@ -28,7 +28,8 @@ lint: ## Run bash syntax checks (and shellcheck if installed)
 	fi
 	@echo "Lint checks passed."
 
-test: ## Run automated configuration, idempotency, security, and Fish tests
+test: ## Run automated static, configuration, idempotency, security, and Fish tests
+	@bash tests/test-static.sh
 	@bash tests/test-config.sh
 	@bash tests/test-idempotency.sh
 	@bash tests/test-security.sh

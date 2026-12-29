@@ -61,6 +61,7 @@ Primary Modes:
   --module <name>          Run a specific module (repeatable; e.g., ssh, audit, docker)
   --report                 Run live system validation and print status report
   --rollback [session_dir] Roll back files from the specified or latest backup session
+  --list-backups           List available backup sessions under /var/backups/almalinux-setup
   --list-modules           List available modules
 
 Configuration Overrides:
@@ -95,7 +96,7 @@ resolve_module_id() {
         audit|auditd) input="audit" ;;
         log|logs|logging|journald|rsyslog) input="logging" ;;
         update|updates|dnf-automatic) input="updates" ;;
-        tool|tools|herdr) input="tools" ;;
+        tool|tools|herdr|fish) input="tools" ;;
         sysctl|kernel) input="sysctl" ;;
         valid|validate|validation|report) input="validation" ;;
     esac
@@ -180,6 +181,11 @@ parse_args() {
                     shift
                 fi
                 ;;
+            --list-backups)
+                MODE="list-backups"
+                CHECK_ONLY=1
+                shift
+                ;;
             --list-modules)
                 printf '%s\n' "${ALL_MODULES[@]}"
                 exit "$EXIT_OK"
@@ -255,6 +261,10 @@ main() {
     export CLI_SERVER_NAME CLI_ADMIN_USER CLI_SSH_PUBKEY CLI_SSH_PUBKEY_FILE ADMIN_USER
 
     case "$MODE" in
+        list-backups)
+            list_backups
+            exit "$EXIT_OK"
+            ;;
         rollback)
             require_root || exit "$EXIT_PREREQ"
             acquire_lock || exit "$EXIT_LOCKED"
@@ -262,13 +272,18 @@ main() {
             exit $?
             ;;
         check)
-            run_module_by_id "00-preflight"
-            run_module_by_id "15-validation"
-            exit "$EXIT_OK"
+            local pre_rc=0 val_rc=0
+            run_module_by_id "00-preflight" || pre_rc=$?
+            run_module_by_id "15-validation" || val_rc=$?
+            if [[ "$pre_rc" -ne 0 ]]; then
+                exit "$pre_rc"
+            fi
+            exit "$val_rc"
             ;;
         report)
-            run_module_by_id "15-validation"
-            exit "$EXIT_OK"
+            local rep_rc=0
+            run_module_by_id "15-validation" || rep_rc=$?
+            exit "$rep_rc"
             ;;
         module)
             if [[ "$DRY_RUN" -eq 0 && "$CHECK_ONLY" -eq 0 ]]; then

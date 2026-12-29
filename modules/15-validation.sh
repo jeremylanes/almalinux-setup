@@ -8,6 +8,7 @@ set -Eeuo pipefail
 _VAL_FAILS=0
 _VAL_WARNS=0
 _VAL_PASSES=0
+_VAL_SKIPS=0
 
 _report_line() {
     local status="$1"
@@ -17,6 +18,7 @@ _report_line() {
         OK)   _VAL_PASSES=$((_VAL_PASSES + 1)) ;;
         WARN) _VAL_WARNS=$((_VAL_WARNS + 1)) ;;
         FAIL) _VAL_FAILS=$((_VAL_FAILS + 1)) ;;
+        SKIP) _VAL_SKIPS=$((_VAL_SKIPS + 1)) ;;
     esac
     if [[ -n "$detail" ]]; then
         printf '  [%-4s] %s (%s)\n' "$status" "$label" "$detail"
@@ -29,6 +31,7 @@ module_15_validation() {
     _VAL_FAILS=0
     _VAL_WARNS=0
     _VAL_PASSES=0
+    _VAL_SKIPS=0
 
     printf '\nALMALINUX SETUP REPORT\n\n'
 
@@ -249,10 +252,17 @@ module_15_validation() {
 
     # --- Updates ---
     printf '\nUpdates\n'
-    if systemctl is-enabled --quiet dnf-automatic.timer 2>/dev/null; then
-        _report_line OK "DNF Automatic enabled"
+    if systemctl is-enabled --quiet dnf-automatic.timer 2>/dev/null \
+        && systemctl is-active --quiet dnf-automatic.timer 2>/dev/null; then
+        if [[ -r /etc/dnf/automatic.conf ]] \
+            && grep -Eq '^[[:space:]]*upgrade_type[[:space:]]*=[[:space:]]*security' /etc/dnf/automatic.conf \
+            && grep -Eq '^[[:space:]]*apply_updates[[:space:]]*=[[:space:]]*yes' /etc/dnf/automatic.conf; then
+            _report_line OK "DNF Automatic enabled" "timer active, security updates applied automatically"
+        else
+            _report_line WARN "DNF Automatic enabled" "timer active, verify /etc/dnf/automatic.conf security/apply settings"
+        fi
     else
-        _report_line FAIL "DNF Automatic enabled" "dnf-automatic.timer not enabled"
+        _report_line FAIL "DNF Automatic enabled" "dnf-automatic.timer not enabled and active"
     fi
 
     # --- Tools ---
@@ -362,7 +372,12 @@ module_15_validation() {
         fi
     fi
 
-    printf '\nSummary: passed=%d warnings=%d failed=%d\n' "$_VAL_PASSES" "$_VAL_WARNS" "$_VAL_FAILS"
+    printf '\nSummary: passed=%d warnings=%d failed=%d skipped=%d\n' "$_VAL_PASSES" "$_VAL_WARNS" "$_VAL_FAILS" "$_VAL_SKIPS"
+    if [[ ! -f /var/log/security/ssh-external-verified ]]; then
+        printf 'Human Action Required:\n'
+        printf '  - VALIDATION SSH EXTERNE REQUISE: test a new SSH login as %s from an external machine.\n' "$admin_user"
+        printf '  - Verify external port exposure with: nmap -Pn -sT -p 1-65535 <server-ip>\n'
+    fi
     if [[ "$_VAL_FAILS" -eq 0 ]]; then
         printf 'RESULT: SUCCESS\n'
         return "$EXIT_OK"

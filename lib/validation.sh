@@ -311,6 +311,11 @@ validate_all_configs() {
         errors=1
     fi
 
+    if ! validate_bool "${FIREWALL_ICMP_BLOCK_INVERSION:-false}"; then
+        log_error "FIREWALL_ICMP_BLOCK_INVERSION must be 'true' or 'false'."
+        errors=1
+    fi
+
     # SSH validations
     if ! validate_port "${SSH_PORT:-}"; then
         log_error "Invalid SSH_PORT '${SSH_PORT:-}'. Must be 1-65535."

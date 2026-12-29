@@ -337,12 +337,19 @@ module_04_ssh() {
     fi
     log_ok "Effective sshd -T directives verified (port=${ssh_port}, pqc_kex=${has_pqc_kex})."
 
-    # Reload sshd without terminating active sessions
+    # Reload sshd without terminating active sessions, then verify service is actually active
     if [[ "${LAST_WRITE_CHANGED:-1}" -eq 1 ]] || ! is_service_active sshd; then
         reload_or_restart_service sshd
     else
         log_ok "sshd configuration unchanged and service already active."
     fi
+    if ! is_service_active sshd; then
+        log_error "sshd is NOT active after reload! Rolling back ${dropin} and restarting sshd."
+        rollback_file "$dropin" || true
+        systemctl restart sshd >/dev/null 2>&1 || true
+        return "$EXIT_VALIDATION"
+    fi
+    log_ok "Verified sshd systemd service is active."
 
     log_warn "MANDATORY INDEPENDENT SSH TEST: Keep this session open and test from an EXTERNAL machine:"
     log_warn "  1. ssh -v -p ${ssh_port} ${ADMIN_USER:-lane}@<server-ip>                         (must succeed)"

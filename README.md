@@ -53,7 +53,7 @@ sudo bash /tmp/almalinux-setup.sh --ref v1.0.0 --sha256 <64-hex> \
 | **System & Identity** | CRB + EPEL 10, `chronyd`, `umask 027`, persistent UUID (`/etc/server-identity`, never regenerated), `hostnamectl` |
 | **Users & RBAC** | Admin `lane` (`wheel`, `ssh-users`), `visudo -cf` sudoers, `/opt/apps` isolation, POSIX ACL & `NOEXEC` sudo helpers (`modules/03-users.sh`) |
 | **OpenSSH & PQC** | Key-only auth, `PermitRootLogin no`, `AllowGroups ssh-users`, `StrictModes` + `/etc/pam.d/sshd` + `sshd -t`/`-T` gates, `mlkem768x25519-sha256` prioritized when supported (Ed25519 is classical), report at `/var/log/security/crypto-report.txt` |
-| **Firewall** | `firewalld` (`nftables`), primary interface & active zone/source audit, IPv4/IPv6 policy report, strict default-zone allowlist (`ssh`, `http`, `https`), removes unauthorized services/ports/source-ports/forward-ports/protocols/masquerade, read-only `nftables` inspection, report at `/var/log/security/firewall-audit-report.txt` |
+| **Firewall** | `firewalld` (`nftables`), primary interface & active/permanent zone/source audit, IPv4/IPv6 policy report, strict default-zone allowlist (`ssh`, `http`, `https`), removes unauthorized services/ports/source-ports/forward-ports/protocols/masquerade/`icmp-block-inversion`, read-only `nftables` inspection, report at `/var/log/security/firewall-audit-report.txt` |
 | **SELinux & Fail2ban** | SELinux `Enforcing` + `container-selinux` contexts; Fail2ban `sshd` jail (`firewallcmd-rich-rules`, OpenSSH 9.9 `sshd-session` match) |
 | **Audit & Logging** | `audit` + `audit-rules` (`augenrules --load`), persistent `journald`, `rsyslog` + logrotate, optional TLS remote forwarding + SELinux-safe `audisp-syslog` |
 | **Updates & Kernel** | `dnf-automatic` (security updates only, `reboot = never` default), Docker-safe `sysctl` hardening, core dumps disabled |
@@ -70,7 +70,7 @@ sudo bash /tmp/almalinux-setup.sh --ref v1.0.0 --sha256 <64-hex> \
   - `conf.d/20-almalinux-setup-interactive.fish`: minimal interactive abbreviations (`ll`, `vim`, `bcat`).
   - `config.fish`: minimal entrypoint (pre-existing custom user `config.fish` is backed up and preserved untouched).
   - `functions/` & `completions/`: created cleanly; native completions for `git`, `systemctl`, `journalctl`, `dnf`, `firewall-cmd`, plus Docker + Compose V2 completions via `docker completion fish` only when not already supplied by system packages.
-- Safe shell rollback: previous login shell is recorded in `shell-backup.tsv` and restored automatically if smoke-testing or session rollback triggers.
+- Safe shell switch & rollback: verifies Fish starts cleanly (`su -s`) and checks completions **before** running `usermod -s`, verifies the result with `getent passwd`, records the previous shell in `shell-backup.tsv`, and restores it automatically on failure or session rollback.
 
 ---
 
@@ -79,9 +79,10 @@ sudo bash /tmp/almalinux-setup.sh --ref v1.0.0 --sha256 <64-hex> \
 ```bash
 sudo ./setup.sh --all                     # Full bootstrap in dependency order
 sudo ./setup.sh --dry-run                 # Simulate without modifying the host
-sudo ./setup.sh --check                   # Read-only preflight + validation
-sudo ./setup.sh --module <name>           # Single module (ssh, firewall, audit, tools, docker, ...)
-sudo ./setup.sh --report                  # Live verification report
+sudo ./setup.sh --check                   # Read-only preflight + validation (exits non-zero on failure)
+sudo ./setup.sh --module <name>           # Single module (ssh, firewall, audit, tools, fish, docker, ...)
+sudo ./setup.sh --report                  # Live verification report (passed/warnings/failed/skipped)
+sudo ./setup.sh --list-backups            # List available dated backup sessions
 sudo ./setup.sh --rollback [session_dir]  # Roll back session and print rollback report
 sudo ./setup.sh --list-modules            # List all 16 modules
 ```

@@ -165,6 +165,21 @@ firewall_audit_extended_state() {
         done <<<"$active_zones_raw"
     fi
 
+    # 1b. Audit permanent zones with source bindings even if not currently active
+    local all_perm_zones_raw all_perm_zones=() pz pz_src
+    all_perm_zones_raw="$(firewall-cmd --permanent --get-zones 2>/dev/null || true)"
+    if [[ -n "$all_perm_zones_raw" ]]; then
+        read -r -a all_perm_zones <<<"$all_perm_zones_raw"
+        for pz in "${all_perm_zones[@]}"; do
+            [[ -z "$pz" || "$pz" == "$default_zone" || "$pz" == "docker" ]] && continue
+            pz_src="$(firewall-cmd --permanent --zone="$pz" --list-sources 2>/dev/null || true)"
+            if [[ -n "$pz_src" ]]; then
+                log_warn "Permanent non-default zone '${pz}' has source bindings ('${pz_src}'); sources bypass interface zone '${default_zone}'."
+                _FW_LIMITATIONS_LOG+=("Permanent zone '${pz}' source bindings ('${pz_src}') take precedence over '${default_zone}'.")
+            fi
+        done
+    fi
+
     # Verify primary network interface zone alignment
     if [[ -n "${_FW_PRIMARY_IFACE:-}" ]]; then
         if [[ -n "${_FW_PRIMARY_IFACE_ZONE:-}" && "${_FW_PRIMARY_IFACE_ZONE}" != "$default_zone" ]]; then
@@ -393,7 +408,7 @@ firewall_reconcile_zone() {
         _FW_CONTROLLED_LOG+=("masquerade on zone '${zone}': allowed by config")
     fi
 
-    # 8. ICMP blocks audit & reconciliation (default empty preserves PMTUD/NDP)
+    # 8. ICMP blocks & ICMP block inversion audit & reconciliation (default preserves PMTUD/NDP)
     local icmp_raw existing_icmps=() ic
     icmp_raw="$(firewall-cmd --permanent --zone="$zone" --list-icmp-blocks 2>/dev/null || true)"
     if [[ -n "$icmp_raw" ]]; then
@@ -413,31 +428,53 @@ firewall_reconcile_zone() {
         _FW_KEPT_LOG+=("icmp-block: ${ic}")
     done
 
-    # Always reload when changes were applied OR if runtime differs from permanent
-    local rt_svcs perm_svcs rt_ports perm_ports rt_sports perm_sports
-    rt_svcs="$(firewall-cmd --zone="$zone" --list-services 2>/dev/null || true)"
-    perm_svcs="$(firewall-cmd --permanent --zone="$zone" --list-services 2>/dev/null || true)"
-    rt_ports="$(firewall-cmd --zone="$zone" --list-ports 2>/dev/null || true)"
-    perm_ports="$(firewall-cmd --permanent --zone="$zone" --list-ports 2>/dev/null || true)"
-    rt_sports="$(firewall-cmd --zone="$zone" --list-source-ports 2>/dev/null || true)"
-    perm_sports="$(firewall-cmd --permanent --zone="$zone" --list-source-ports 2>/dev/null || true)"
+    if [[ "${FIREWALL_ICMP_BLOCK_INVERSION:-false}" == "false" ]]; then
+        if firewall-cmd --permanent --zone="$zone" --query-icmp-block-inversion >/dev/null 2>&1; then
+            firewall-cmd --permanent --zone="$zone" --remove-icmp-block-inversion >/dev/null
+            log_warn "Disabled unexpected icmp-block-inversion on zone '${zone}' (protects PMTUD/NDP)."
+            _FW_REMOVED_LOG+=("icmp-block-inversion on zone '${zone}'")
+            changed=1
+        fi
+        _FW_KEPT_LOG+=("icmp-block-inversion on zone '${zone}': disabled")
+    else
+        _FW_CONTROLLED_LOG+=("icmp-block-inversion on zone '${zone}': enabled by config")
+    fi
 
-    if [[ "$changed" -eq 1 || "$rt_svcs" != "$perm_svcs" || "$rt_ports" != "$perm_ports" || "$rt_sports" != "$perm_sports" ]]; then
+    # Always reload when changes were applied OR if runtime differs from permanent
+    _zone_state_sig() {
+        local mode_flag="$1"
+        local z="$2"
+        local args=()
+        [[ -n "$mode_flag" ]] && args+=("$mode_flag")
+        local inv="no" masq="no"
+        firewall-cmd "${args[@]}" --zone="$z" --query-icmp-block-inversion >/dev/null 2>&1 && inv="yes"
+        firewall-cmd "${args[@]}" --zone="$z" --query-masquerade >/dev/null 2>&1 && masq="yes"
+        printf 's=%s|p=%s|sp=%s|fp=%s|pr=%s|ib=%s|inv=%s|m=%s' \
+            "$(firewall-cmd "${args[@]}" --zone="$z" --list-services 2>/dev/null || true)" \
+            "$(firewall-cmd "${args[@]}" --zone="$z" --list-ports 2>/dev/null || true)" \
+            "$(firewall-cmd "${args[@]}" --zone="$z" --list-source-ports 2>/dev/null || true)" \
+            "$(firewall-cmd "${args[@]}" --zone="$z" --list-forward-ports 2>/dev/null | tr '\n' ',' || true)" \
+            "$(firewall-cmd "${args[@]}" --zone="$z" --list-protocols 2>/dev/null || true)" \
+            "$(firewall-cmd "${args[@]}" --zone="$z" --list-icmp-blocks 2>/dev/null || true)" \
+            "$inv" "$masq"
+    }
+
+    local rt_sig perm_sig
+    rt_sig="$(_zone_state_sig "" "$zone")"
+    perm_sig="$(_zone_state_sig "--permanent" "$zone")"
+
+    if [[ "$changed" -eq 1 || "$rt_sig" != "$perm_sig" ]]; then
         firewall-cmd --reload >/dev/null
         log_ok "Reloaded firewalld so runtime and permanent rules match strictly."
     else
         log_ok "firewalld zone '${zone}' already strictly matches target allowlist."
     fi
 
-    # Verify post-reload runtime == permanent parity
-    rt_svcs="$(firewall-cmd --zone="$zone" --list-services 2>/dev/null || true)"
-    perm_svcs="$(firewall-cmd --permanent --zone="$zone" --list-services 2>/dev/null || true)"
-    rt_ports="$(firewall-cmd --zone="$zone" --list-ports 2>/dev/null || true)"
-    perm_ports="$(firewall-cmd --permanent --zone="$zone" --list-ports 2>/dev/null || true)"
-    rt_sports="$(firewall-cmd --zone="$zone" --list-source-ports 2>/dev/null || true)"
-    perm_sports="$(firewall-cmd --permanent --zone="$zone" --list-source-ports 2>/dev/null || true)"
-    if [[ "$rt_svcs" != "$perm_svcs" || "$rt_ports" != "$perm_ports" || "$rt_sports" != "$perm_sports" ]]; then
-        log_error "Runtime/permanent firewalld drift detected after reload!"
+    # Verify full post-reload runtime == permanent parity across all zone attributes
+    rt_sig="$(_zone_state_sig "" "$zone")"
+    perm_sig="$(_zone_state_sig "--permanent" "$zone")"
+    if [[ "$rt_sig" != "$perm_sig" ]]; then
+        log_error "Runtime/permanent firewalld drift detected after reload! (rt='${rt_sig}' perm='${perm_sig}')"
         return "$EXIT_VALIDATION"
     fi
 

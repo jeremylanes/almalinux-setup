@@ -69,9 +69,12 @@ verify_live_services_and_network() {
     [[ "$(getenforce)" == "Enforcing" ]] || { log_error "SELinux is not Enforcing"; return 1; }
     log_ok "SELinux Enforcing verified."
 
-    # DNF Automatic timer
+    # DNF Automatic timer enabled, active, and configured for security updates
     systemctl is-enabled --quiet dnf-automatic.timer || { log_error "dnf-automatic.timer not enabled"; return 1; }
-    log_ok "dnf-automatic.timer enabled."
+    systemctl is-active --quiet dnf-automatic.timer || { log_error "dnf-automatic.timer not active"; return 1; }
+    grep -Eq '^[[:space:]]*upgrade_type[[:space:]]*=[[:space:]]*security' /etc/dnf/automatic.conf || { log_error "dnf-automatic upgrade_type is not security"; return 1; }
+    grep -Eq '^[[:space:]]*apply_updates[[:space:]]*=[[:space:]]*yes' /etc/dnf/automatic.conf || { log_error "dnf-automatic apply_updates is not yes"; return 1; }
+    log_ok "dnf-automatic.timer enabled/active and security updates configured."
 
     # Firewalld + nftables
     local target
@@ -161,6 +164,9 @@ if [[ -z "$PUBKEY_FILE" || ! -f "$PUBKEY_FILE" ]]; then
     exit 2
 fi
 
+log_section "Scenario 0: Initial Read-Only --check (expected non-zero on fresh host)"
+"${SCRIPT_DIR}/setup.sh" --check || log_info "Initial --check reported non-compliant baseline as expected."
+
 log_section "Scenario 3: Dry-Run Simulation"
 "${SCRIPT_DIR}/setup.sh" --dry-run --non-interactive --server-name "$SERVER_NAME_ARG" --ssh-pubkey-file "$PUBKEY_FILE"
 
@@ -180,7 +186,9 @@ log_ok "UUID preserved across idempotent second run: ${UUID_AFTER_RUN2}"
 log_section "Scenario 4: Single Module Execution"
 "${SCRIPT_DIR}/setup.sh" --module firewall --non-interactive
 
-log_section "Scenario 5 & 6: Simulated Module Failure & Rollback Verification"
+log_section "Scenario 5 & 6: Simulated Module Failure, Rollback & Backup Listing Verification"
+"${SCRIPT_DIR}/setup.sh" --list-backups
+"${SCRIPT_DIR}/tests/test-static.sh"
 "${SCRIPT_DIR}/tests/test-security.sh"
 
 verify_live_services_and_network
