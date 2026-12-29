@@ -71,10 +71,24 @@ _module_00_check_disk() {
 
 _module_00_check_admin_key_hint() {
     local admin_user="${ADMIN_USER:-lane}"
-    if [[ -n "${CLI_SSH_PUBKEY:-}" || -n "${ADMIN_SSH_PUBKEY:-}" || -n "${CLI_SSH_PUBKEY_FILE:-}" || -n "${ADMIN_SSH_PUBKEY_FILE:-}" ]]; then
-        log_ok "SSH public key source provided via CLI or configuration."
+    if [[ -n "${CLI_SSH_PUBKEY:-}" ]]; then
+        if ! validate_ssh_pubkey "${CLI_SSH_PUBKEY}"; then
+            log_error "SSH public key passed via --ssh-pubkey is invalid. Fix it before proceeding."
+            return "$EXIT_VALIDATION"
+        fi
+        log_ok "CLI SSH public key validated."
+    elif [[ -n "${ADMIN_SSH_PUBKEY:-}" ]]; then
+        if ! validate_ssh_pubkey "${ADMIN_SSH_PUBKEY}"; then
+            log_error "SSH public key in ADMIN_SSH_PUBKEY is invalid."
+            return "$EXIT_VALIDATION"
+        fi
+        log_ok "Configured SSH public key validated."
+    elif [[ -n "${CLI_SSH_PUBKEY_FILE:-}" || -n "${ADMIN_SSH_PUBKEY_FILE:-}" ]]; then
+        log_ok "SSH public key file path provided via CLI or configuration."
     elif [[ -s "/home/${admin_user}/.ssh/authorized_keys" ]]; then
         log_ok "Existing authorized_keys found for '${admin_user}'."
+    elif [[ "${NON_INTERACTIVE:-0}" -eq 0 && -t 0 ]]; then
+        log_info "No SSH public key pre-configured; you will be prompted during Module 03 (Users)."
     else
         log_warn "No SSH public key detected yet for '${admin_user}'. SSH hardening will refuse to run until a key is available."
     fi

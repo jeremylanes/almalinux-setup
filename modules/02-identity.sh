@@ -43,13 +43,29 @@ ensure_server_identity() {
             log_error "Server name is required (use --server-name <name> or set SERVER_NAME in config/server.conf)."
             return "$EXIT_VALIDATION"
         fi
-        read -r -p "Enter Marvel-inspired server name (lowercase letters, digits, hyphens): " final_name
-    fi
-
-    final_name="${final_name,,}"
-    if ! validate_hostname "$final_name"; then
-        log_error "Invalid server name '${final_name}'. Must match RFC 1123 hostname label."
-        return "$EXIT_VALIDATION"
+        local attempt=0
+        while true; do
+            attempt=$((attempt + 1))
+            if (( attempt > 5 )); then
+                log_error "Too many invalid server name attempts."
+                return "$EXIT_VALIDATION"
+            fi
+            printf '\n' >&2
+            read -r -p "Server name (Marvel-inspired, lowercase letters/digits/hyphens, e.g. stark): " final_name
+            final_name="${final_name,,}"
+            final_name="${final_name#"${final_name%%[![:space:]]*}"}"
+            final_name="${final_name%"${final_name##*[![:space:]]}"}"
+            if validate_hostname "$final_name"; then
+                break
+            fi
+            log_warn "Invalid server name '${final_name}'. Use lowercase letters, digits, and hyphens only (e.g., stark, shuri, vision)."
+        done
+    else
+        final_name="${final_name,,}"
+        if ! validate_hostname "$final_name"; then
+            log_error "Invalid server name '${final_name}'. Must match RFC 1123 hostname label."
+            return "$EXIT_VALIDATION"
+        fi
     fi
 
     local final_hostname="${existing_hostname:-$final_name}"

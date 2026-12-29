@@ -6,37 +6,34 @@ Idempotent, auditable, zero-footprint one-shot execution, with pre-change backup
 
 ---
 
-## Quick Start (One-Shot, No Clone)
+## Quick Start (One-Shot, Interactive, No Clone)
 
-Run on a fresh AlmaLinux 10 server (downloads to a temp directory, verifies syntax, runs `setup.sh`, cleans up everything on exit):
+Run on a fresh AlmaLinux 10 server with **zero parameters** — it prompts interactively when needed (server name, SSH public key, local sudo password for `lane`) and cleans up all temporary files on exit:
 
 ```bash
 curl -fsSL --proto '=https' --tlsv1.2 \
   https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \
   -o /tmp/almalinux-setup.sh \
-&& sudo bash /tmp/almalinux-setup.sh --all --server-name stark --ssh-pubkey "ssh-ed25519 AAAA..." ; \
+&& sudo bash /tmp/almalinux-setup.sh ; \
 rm -f /tmp/almalinux-setup.sh
 ```
 
-For reproducible runs, pin a release tag and archive digest:
+Non-interactive / pinned release mode (for automation):
 
 ```bash
 sudo bash /tmp/almalinux-setup.sh --ref v1.0.0 --sha256 <64-hex> \
-  --all --server-name stark --ssh-pubkey-file /path/to/lane.pub
+  --all --non-interactive --server-name stark --ssh-pubkey-file /path/to/lane.pub
 ```
 
-### Mandatory Post-Run Steps (Keep Your First SSH Session Open)
+### Mandatory Post-Run Check (Keep Your First SSH Session Open)
 
 ```bash
-# 1. Set a strong local sudo password for lane (SSH password auth remains disabled)
-sudo passwd lane
+# From a SECOND terminal, confirm key login & hybrid PQC KEX before closing session 1
+ssh -v lane@<server-ip>                         # must succeed (check mlkem768x25519-sha256)
+ssh -o PubkeyAuthentication=no lane@<server-ip> # must fail
+ssh root@<server-ip>                            # must fail
 
-# 2. From a SECOND terminal, confirm key login & hybrid PQC KEX before closing session 1
-ssh -v lane@<server-ip>                  # must succeed (check mlkem768x25519-sha256)
-ssh -o PubkeyAuthentication=no lane@<server-ip>  # must fail
-ssh root@<server-ip>                     # must fail
-
-# 3. Verify external port exposure from an outside host
+# Verify external port exposure from an outside host
 nmap -Pn -sT -p 1-65535 <server-ip>
 ```
 

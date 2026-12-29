@@ -218,6 +218,52 @@ revoke_sudo_command() {
 
 # Internal helpers ------------------------------------------------------------
 
+# Interactively prompt the operator for a valid SSH public key (or file path)
+# with retry loop so a copy-paste mistake never aborts or triggers a rollback.
+prompt_for_ssh_pubkey() {
+    local admin_user="$1"
+    local max_attempts="${2:-5}"
+    local attempt=0
+    local raw_input=""
+    local candidate=""
+
+    printf '\n' >&2
+    printf 'SSH public key required for admin user '\''%s'\'' (key-only SSH access).\n' "$admin_user" >&2
+    printf 'On your local machine, run: cat ~/.ssh/id_ed25519.pub\n' >&2
+    printf 'Paste the full public key line below (or enter a file path on this server):\n' >&2
+
+    while (( attempt < max_attempts )); do
+        attempt=$((attempt + 1))
+        if ! read -r -p "SSH public key for ${admin_user}: " raw_input; then
+            log_error "End of input while waiting for SSH public key."
+            return 1
+        fi
+        raw_input="${raw_input%$'\r'}"
+        raw_input="${raw_input#"${raw_input%%[![:space:]]*}"}"
+        raw_input="${raw_input%"${raw_input##*[![:space:]]}"}"
+
+        if [[ -z "$raw_input" ]]; then
+            log_warn "Empty input (attempt ${attempt}/${max_attempts}). Paste the full ssh-ed25519 line."
+            continue
+        fi
+
+        if [[ -f "$raw_input" ]]; then
+            candidate="$(tr -d '\r' <"$raw_input" | grep -vE '^[[:space:]]*(#|$)' | head -n 1 || true)"
+        else
+            candidate="$raw_input"
+        fi
+
+        if validate_ssh_pubkey "$candidate"; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+        log_warn "Please try again (attempt ${attempt}/${max_attempts}). Never paste a private key."
+    done
+
+    log_error "Failed to obtain a valid SSH public key after ${max_attempts} attempts."
+    return 1
+}
+
 _resolve_admin_pubkey() {
     local admin_user="$1"
 
@@ -226,7 +272,7 @@ _resolve_admin_pubkey() {
         return 0
     fi
     if [[ -n "${CLI_SSH_PUBKEY_FILE:-}" && -f "${CLI_SSH_PUBKEY_FILE}" ]]; then
-        tr -d '\r' <"${CLI_SSH_PUBKEY_FILE}" | grep -v '^[[:space:]]*$' | head -n 1
+        tr -d '\r' <"${CLI_SSH_PUBKEY_FILE}" | grep -vE '^[[:space:]]*(#|$)' | head -n 1
         return 0
     fi
     if [[ -n "${ADMIN_SSH_PUBKEY:-}" ]]; then
@@ -234,12 +280,16 @@ _resolve_admin_pubkey() {
         return 0
     fi
     if [[ -n "${ADMIN_SSH_PUBKEY_FILE:-}" && -f "${ADMIN_SSH_PUBKEY_FILE}" ]]; then
-        tr -d '\r' <"${ADMIN_SSH_PUBKEY_FILE}" | grep -v '^[[:space:]]*$' | head -n 1
+        tr -d '\r' <"${ADMIN_SSH_PUBKEY_FILE}" | grep -vE '^[[:space:]]*(#|$)' | head -n 1
         return 0
     fi
     if [[ -s "/home/${admin_user}/.ssh/authorized_keys" ]]; then
         tr -d '\r' <"/home/${admin_user}/.ssh/authorized_keys" | grep -vE '^[[:space:]]*(#|$)' | head -n 1
         return 0
+    fi
+    if [[ "${NON_INTERACTIVE:-0}" -eq 0 && "${DRY_RUN:-0}" -eq 0 && -t 0 ]]; then
+        prompt_for_ssh_pubkey "$admin_user"
+        return $?
     fi
     return 1
 }
@@ -355,7 +405,24 @@ module_03_users() {
         local pw_status
         pw_status="$(passwd -S "$admin_user" 2>/dev/null | awk '{print $2}' || true)"
         if [[ "$pw_status" != "PS" && "$pw_status" != "P" ]]; then
-            log_warn "User '${admin_user}' does not have a local password set yet; run 'sudo passwd ${admin_user}' for passworded sudo access."
+            if [[ "${NON_INTERACTIVE:-0}" -eq 0 && -t 0 ]]; then
+                log_info "Admin user '${admin_user}' needs a local password for sudo (SSH password login stays disabled)."
+                if confirm_action "Set local sudo password for '${admin_user}' now?" "true"; then
+                    local pw_try=0
+                    while (( pw_try < 3 )); do
+                        pw_try=$((pw_try + 1))
+                        if passwd "$admin_user"; then
+                            log_ok "Local sudo password configured for '${admin_user}'."
+                            break
+                        fi
+                        log_warn "Password update did not succeed (attempt ${pw_try}/3)."
+                    done
+                else
+                    log_warn "Remember to run 'sudo passwd ${admin_user}' before closing your root session."
+                fi
+            else
+                log_warn "User '${admin_user}' does not have a local password set yet; run 'sudo passwd ${admin_user}' for passworded sudo access."
+            fi
         fi
     fi
 

@@ -295,7 +295,6 @@ assert_fail "setup.sh rejects unknown module" "${SCRIPT_DIR}/setup.sh" --module 
 printf '\n=== 7. One-Shot Runner (install.sh) Checks ===\n'
 assert_ok "install.sh --installer-help" "${SCRIPT_DIR}/install.sh" --installer-help
 assert_ok "install.sh --installer-version" "${SCRIPT_DIR}/install.sh" --installer-version
-assert_fail "install.sh rejects empty args" "${SCRIPT_DIR}/install.sh"
 assert_fail "install.sh rejects invalid repo" "${SCRIPT_DIR}/install.sh" --repo "bad repo;rm" --version
 assert_fail "install.sh rejects path-traversal ref" "${SCRIPT_DIR}/install.sh" --ref "../etc" --version
 assert_fail "install.sh rejects malformed sha256" "${SCRIPT_DIR}/install.sh" --sha256 "not-a-hash" --version

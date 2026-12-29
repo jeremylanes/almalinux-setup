@@ -8,11 +8,11 @@ set -Eeuo pipefail
 # integrity and Bash syntax, executes setup.sh directly, and removes the
 # temporary files on exit (leaves nothing installed in /opt or /usr/local).
 #
-# Quick one-shot execution on a fresh AlmaLinux 10 server:
+# Quick one-shot execution on a fresh AlmaLinux 10 server (interactive):
 #   curl -fsSL --proto '=https' --tlsv1.2 \
 #     https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \
 #     -o /tmp/almalinux-setup.sh \
-#   && sudo bash /tmp/almalinux-setup.sh --all --server-name stark --ssh-pubkey "ssh-ed25519 AAAA..." ; \
+#   && sudo bash /tmp/almalinux-setup.sh ; \
 #   rm -f /tmp/almalinux-setup.sh
 #
 # Pass --keep only if you want to keep /opt/almalinux-setup installed on disk.
@@ -64,11 +64,11 @@ All other options (--all, --dry-run, --check, --report, --rollback, --module,
 --server-name, --ssh-pubkey, --ssh-pubkey-file, --non-interactive, --verbose,
 --help, --version) are forwarded directly to setup.sh.
 
-Example (configure a fresh server in one shot and leave nothing behind):
+Example (configure a fresh server interactively with zero parameters):
   curl -fsSL --proto '=https' --tlsv1.2 \\
     https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \\
     -o /tmp/almalinux-setup.sh \\
-  && sudo bash /tmp/almalinux-setup.sh --all --server-name stark --ssh-pubkey "ssh-ed25519 AAAA..."
+  && sudo bash /tmp/almalinux-setup.sh ; \\
   rm -f /tmp/almalinux-setup.sh
 EOF
     }
@@ -77,11 +77,6 @@ EOF
     log_ok()    { printf '[OK   ] %s\n' "$*"; }
     log_warn()  { printf '[WARN ] %s\n' "$*" >&2; }
     log_error() { printf '[ERROR] %s\n' "$*" >&2; }
-
-    if [[ "$#" -eq 0 ]]; then
-        print_usage
-        exit 2
-    fi
 
     while [[ "$#" -gt 0 ]]; do
         case "$1" in
@@ -163,8 +158,8 @@ EOF
             fi
         fi
     elif [[ "${#setup_args[@]}" -eq 0 ]]; then
-        log_error "No setup.sh options provided (e.g., --all, --dry-run, --check, --report). Use --installer-help for usage."
-        exit 2
+        # Zero-parameter invocation defaults to interactive full setup (--all)
+        setup_args=(--all)
     fi
 
     local req_cmd
