@@ -1,0 +1,42 @@
+# =============================================================================
+# Example rsyslog TLS forwarding configuration for tamper-resistant off-host logs
+# Copy to /etc/rsyslog.d/90-almalinux-setup-remote-tls.conf (or enable via
+# config/logging.conf) AFTER installing valid TLS certificates and verifying
+# connectivity to an independent remote log collector (append-only / WORM storage).
+# =============================================================================
+
+# Load TLS network driver and file input driver for auditd log forwarding
+module(load="imfile" PollingInterval="5")
+
+# Forward /var/log/audit/audit.log to remote collector (local root can still
+# tamper with local copies; remote append-only ingestion is required for assurance).
+input(
+    type="imfile"
+    File="/var/log/audit/audit.log"
+    Tag="auditd:"
+    Severity="info"
+    Facility="local6"
+)
+
+global(
+    DefaultNetstreamDriver="gtls"
+    DefaultNetstreamDriverCAFile="{{RSYSLOG_REMOTE_CA_CERT}}"
+    DefaultNetstreamDriverCertFile="{{RSYSLOG_REMOTE_CLIENT_CERT}}"
+    DefaultNetstreamDriverKeyFile="{{RSYSLOG_REMOTE_CLIENT_KEY}}"
+)
+
+action(
+    type="omfwd"
+    Target="{{RSYSLOG_REMOTE_HOST}}"
+    Port="{{RSYSLOG_REMOTE_PORT}}"
+    Protocol="tcp"
+    StreamDriver="gtls"
+    StreamDriverMode="1"
+    StreamDriverAuthMode="x509/name"
+    StreamDriverPermittedPeers="{{RSYSLOG_REMOTE_PERMITTED_PEER}}"
+    queue.type="LinkedList"
+    queue.filename="remote_tls_fwd"
+    queue.saveOnShutdown="on"
+    queue.maxDiskSpace="512m"
+    action.resumeRetryCount="-1"
+)

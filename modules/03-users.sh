@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+set -Eeuo pipefail
+# =============================================================================
+# modules/03-users.sh: Admin user, RBAC helpers, POSIX ACLs, and safe sudoers
+# =============================================================================
+
+_SCRIPT_ROOT_03="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+_ensure_group() {
+    local grp="$1"
+    if getent group "$grp" >/dev/null 2>&1; then
+        log_debug "Group already exists: ${grp}"
+        return 0
+    fi
+    run_cmd groupadd "$grp"
+    log_ok "Created group: ${grp}"
+}
+
+# Reusable role/user management API -------------------------------------------
+
+create_user() {
+    local username="$1"
+    local ssh_pubkey="${2:-}"
+    local role_group="${3:-}"
+    local allow_ssh="${4:-true}"
+
+    if ! validate_username "$username"; then
+        log_error "Invalid username: ${username}"
+        return "$EXIT_VALIDATION"
+    fi
+    if [[ "$username" == "root" ]]; then
+        log_error "Refusing to manage root via create_user."
+        return "$EXIT_VALIDATION"
+    fi
+    if [[ "$role_group" == "wheel" ]]; then
+        log_error "Ordinary users created via create_user must not be added to 'wheel'."
+        return "$EXIT_VALIDATION"
+    fi
+
+    if ! id "$username" >/dev/null 2>&1; then
+        run_cmd useradd -m -s /bin/bash -U "$username"
+        log_ok "Created user '${username}' with personal primary group and /bin/bash."
+    else
+        log_debug "User already exists: ${username}"
+    fi
+
+    if [[ -d "/home/${username}" ]]; then
+        run_cmd chmod 0750 "/home/${username}"
+    fi
+
+    if [[ -n "$role_group" ]]; then
+        _ensure_group "$role_group"
+        run_cmd usermod -aG "$role_group" "$username"
+        log_ok "Added '${username}' to role group '${role_group}'."
+    fi
+
+    if [[ "$allow_ssh" == "true" ]]; then
+        local ssh_grp="${SSH_ALLOW_GROUP:-ssh-users}"
+        _ensure_group "$ssh_grp"
+        run_cmd usermod -aG "$ssh_grp" "$username"
+    fi
+
+    if [[ -n "$ssh_pubkey" ]]; then
+        _install_ssh_pubkey_for_user "$username" "$ssh_pubkey"
+    fi
+}
+
+remove_user() {
+    local username="$1"
+    local remove_home="${2:-false}"
+
+    if ! validate_username "$username"; then
+        log_error "Invalid username: ${username}"
+        return "$EXIT_VALIDATION"
+    fi
+    if [[ "$username" == "root" || "$username" == "${ADMIN_USER:-lane}" ]]; then
+        log_error "Refusing to remove protected account: ${username}"
+        return "$EXIT_VALIDATION"
+    fi
+    if ! id "$username" >/dev/null 2>&1; then
+        log_info "User does not exist (idempotent skip): ${username}"
+        return 0
+    fi
+
+    if ! confirm_action "Remove user account '${username}' (remove_home=${remove_home})?" "false"; then
+        log_warn "Removal of '${username}' cancelled."
+        return 1
+    fi
+
+    # Remove dedicated sudoers file if present
+    local sudo_file="/etc/sudoers.d/20-user-${username}"
+    if [[ -f "$sudo_file" ]]; then
+        backup_file "$sudo_file"
+        run_cmd rm -f "$sudo_file"
+    fi
+
+    if [[ "$remove_home" == "true" ]]; then
+        run_cmd userdel -r "$username"
+    else
+        run_cmd userdel "$username"
+    fi
+    log_ok "Removed user '${username}'."
+}
+
+grant_directory_access() {
+    local username="$1"
+    local target_dir="$2"
+    local perms="${3:-rx}"
+
+    validate_username "$username" || return "$EXIT_VALIDATION"
+    validate_path_safe "$target_dir" || return "$EXIT_VALIDATION"
+    if [[ ! "$perms" =~ ^[rwxX-]+$ ]]; then
+        log_error "Invalid ACL permissions '${perms}' (expected subset of rwxX-)."
+        return "$EXIT_VALIDATION"
+    fi
+    require_cmd setfacl getfacl || return "$EXIT_PREREQ"
+
+    if [[ ! -d "$target_dir" ]]; then
+        run_cmd mkdir -p "$target_dir"
+        run_cmd chmod 0750 "$target_dir"
+    fi
+
+    run_cmd setfacl -R -m "u:${username}:${perms}" "$target_dir"
+    run_cmd setfacl -R -d -m "u:${username}:${perms}" "$target_dir"
+    log_ok "Granted POSIX ACL '${perms}' on ${target_dir} to '${username}'."
+}
+
+revoke_directory_access() {
+    local username="$1"
+    local target_dir="$2"
+
+    validate_username "$username" || return "$EXIT_VALIDATION"
+    validate_path_safe "$target_dir" || return "$EXIT_VALIDATION"
+    require_cmd setfacl || return "$EXIT_PREREQ"
+
+    if [[ ! -d "$target_dir" ]]; then
+        log_warn "Directory does not exist: ${target_dir}"
+        return 0
+    fi
+
+    run_cmd setfacl -R -x "u:${username}" "$target_dir"
+    run_cmd setfacl -R -d -x "u:${username}" "$target_dir"
+    log_ok "Revoked POSIX ACL on ${target_dir} from '${username}'."
+}
+
+grant_sudo_command() {
+    local username="$1"
+    local cmd_path="$2"
+    local run_as="${3:-root}"
+
+    validate_username "$username" || return "$EXIT_VALIDATION"
+    validate_username "$run_as" || return "$EXIT_VALIDATION"
+    validate_sudo_command "$cmd_path" || return "$EXIT_VALIDATION"
+    require_cmd visudo || return "$EXIT_PREREQ"
+
+    local sudo_file="/etc/sudoers.d/20-user-${username}"
+    local rule_line="${username} ALL=(${run_as}) NOEXEC: ${cmd_path}"
+    local tmp_sudo
+    tmp_sudo="$(mktemp)"
+    register_temp_path "$tmp_sudo"
+
+    if [[ -f "$sudo_file" ]]; then
+        cp "$sudo_file" "$tmp_sudo"
+        if grep -Fqx "$rule_line" "$tmp_sudo"; then
+            log_ok "Sudo command rule already present for '${username}': ${cmd_path}"
+            rm -f "$tmp_sudo"
+            return 0
+        fi
+    else
+        cat >"$tmp_sudo" <<EOF
+# Managed by almalinux-setup (least-privilege explicit sudo commands).
+Defaults:${username} use_pty, logfile="/var/log/security/sudo.log", env_reset
+EOF
+    fi
+
+    printf '%s\n' "$rule_line" >>"$tmp_sudo"
+    write_file_atomic "$tmp_sudo" "$sudo_file" 0440 root:root visudo -cf
+    rm -f "$tmp_sudo"
+    log_ok "Granted restricted NOEXEC sudo command to '${username}': ${cmd_path}"
+}
+
+revoke_sudo_command() {
+    local username="$1"
+    local cmd_path="$2"
+
+    validate_username "$username" || return "$EXIT_VALIDATION"
+    validate_path_safe "$cmd_path" || return "$EXIT_VALIDATION"
+    local sudo_file="/etc/sudoers.d/20-user-${username}"
+    if [[ ! -f "$sudo_file" ]]; then
+        log_info "No sudoers file found for '${username}' (idempotent skip)."
+        return 0
+    fi
+
+    local tmp_sudo
+    tmp_sudo="$(mktemp)"
+    register_temp_path "$tmp_sudo"
+    grep -Fv " ${cmd_path}" "$sudo_file" >"$tmp_sudo" || true
+    write_file_atomic "$tmp_sudo" "$sudo_file" 0440 root:root visudo -cf
+    rm -f "$tmp_sudo"
+    log_ok "Revoked sudo command '${cmd_path}' from '${username}'."
+}
+
+# Internal helpers ------------------------------------------------------------
+
+_resolve_admin_pubkey() {
+    local admin_user="$1"
+
+    if [[ -n "${CLI_SSH_PUBKEY:-}" ]]; then
+        printf '%s' "$CLI_SSH_PUBKEY"
+        return 0
+    fi
+    if [[ -n "${CLI_SSH_PUBKEY_FILE:-}" && -f "${CLI_SSH_PUBKEY_FILE}" ]]; then
+        tr -d '\r' <"${CLI_SSH_PUBKEY_FILE}" | grep -v '^[[:space:]]*$' | head -n 1
+        return 0
+    fi
+    if [[ -n "${ADMIN_SSH_PUBKEY:-}" ]]; then
+        printf '%s' "$ADMIN_SSH_PUBKEY"
+        return 0
+    fi
+    if [[ -n "${ADMIN_SSH_PUBKEY_FILE:-}" && -f "${ADMIN_SSH_PUBKEY_FILE}" ]]; then
+        tr -d '\r' <"${ADMIN_SSH_PUBKEY_FILE}" | grep -v '^[[:space:]]*$' | head -n 1
+        return 0
+    fi
+    if [[ -s "/home/${admin_user}/.ssh/authorized_keys" ]]; then
+        tr -d '\r' <"/home/${admin_user}/.ssh/authorized_keys" | grep -vE '^[[:space:]]*(#|$)' | head -n 1
+        return 0
+    fi
+    return 1
+}
+
+_install_ssh_pubkey_for_user() {
+    local username="$1"
+    local pubkey="$2"
+
+    validate_ssh_pubkey "$pubkey" || return "$EXIT_VALIDATION"
+
+    local home_dir="/home/${username}"
+    local ssh_dir="${home_dir}/.ssh"
+    local auth_keys="${ssh_dir}/authorized_keys"
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        log_dryrun "Would configure ${ssh_dir} (0700) and ${auth_keys} (0600) for '${username}'."
+        return 0
+    fi
+
+    mkdir -p "$ssh_dir"
+    chmod 0700 "$ssh_dir"
+    chown "${username}:${username}" "$ssh_dir"
+
+    local tmp_ak
+    tmp_ak="$(mktemp)"
+    register_temp_path "$tmp_ak"
+    if [[ -f "$auth_keys" ]]; then
+        cp "$auth_keys" "$tmp_ak"
+    fi
+    if ! grep -Fqx "$pubkey" "$tmp_ak"; then
+        printf '%s\n' "$pubkey" >>"$tmp_ak"
+    fi
+    write_file_atomic "$tmp_ak" "$auth_keys" 0600 "${username}:${username}"
+    rm -f "$tmp_ak"
+
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -RF "$ssh_dir" >/dev/null 2>&1 || true
+    fi
+    log_ok "SSH public key configured for '${username}' with strict permissions."
+}
+
+module_03_users() {
+    log_section "Module 03: Admin User, RBAC & Sudoers"
+
+    local admin_user="${ADMIN_USER:-lane}"
+    local ssh_group="${SSH_ALLOW_GROUP:-ssh-users}"
+    local apps_dir="${APPS_BASE_DIR:-/opt/apps}"
+
+    _ensure_group "$ssh_group"
+
+    if ! id "$admin_user" >/dev/null 2>&1; then
+        run_cmd useradd -m -s /bin/bash -U "$admin_user"
+        log_ok "Created admin user '${admin_user}'."
+    else
+        log_ok "Admin user '${admin_user}' already exists."
+    fi
+
+    run_cmd usermod -s /bin/bash -aG "wheel,${ssh_group}" "$admin_user"
+    if [[ -d "/home/${admin_user}" ]]; then
+        run_cmd chmod 0750 "/home/${admin_user}"
+    fi
+
+    # Resolve & validate SSH public key before configuring SSH
+    local pubkey=""
+    if pubkey="$(_resolve_admin_pubkey "$admin_user")"; then
+        _install_ssh_pubkey_for_user "$admin_user" "$pubkey"
+    else
+        log_error "No SSH public key found for '${admin_user}'."
+        log_error "Supply one via --ssh-pubkey, --ssh-pubkey-file, ADMIN_SSH_PUBKEY, or /home/${admin_user}/.ssh/authorized_keys."
+        if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+            log_warn "Dry-run continuing; real execution will abort to prevent SSH lockout."
+        else
+            return "$EXIT_VALIDATION"
+        fi
+    fi
+
+    # Render and validate sudoers drop-in with visudo -cf
+    local sudo_spec="ALL"
+    if [[ "${ADMIN_SUDO_NOPASSWD:-false}" == "true" ]]; then
+        sudo_spec="NOPASSWD: ALL"
+        log_warn "ADMIN_SUDO_NOPASSWD=true weakens admin authentication; prefer passworded sudo in production."
+    fi
+
+    local tmp_sudo
+    tmp_sudo="$(mktemp)"
+    register_temp_path "$tmp_sudo"
+    render_template "${_SCRIPT_ROOT_03}/templates/sudoers-admin" "$tmp_sudo" \
+        "ADMIN_USER=${admin_user}" \
+        "ADMIN_SUDO_SPEC=${sudo_spec}"
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        log_dryrun "Would validate and install /etc/sudoers.d/10-almalinux-setup-admin"
+    else
+        mkdir -p /var/log/security
+        chmod 0750 /var/log/security
+        write_file_atomic "$tmp_sudo" "/etc/sudoers.d/10-almalinux-setup-admin" 0440 root:root visudo -cf
+    fi
+    rm -f "$tmp_sudo"
+
+    # Check if admin has a local password set when passworded sudo is required
+    if [[ "${ADMIN_SUDO_NOPASSWD:-false}" == "false" && "$DRY_RUN" -eq 0 ]]; then
+        local pw_status
+        pw_status="$(passwd -S "$admin_user" 2>/dev/null | awk '{print $2}' || true)"
+        if [[ "$pw_status" != "PS" && "$pw_status" != "P" ]]; then
+            log_warn "User '${admin_user}' does not have a local password set yet; run 'sudo passwd ${admin_user}' for passworded sudo access."
+        fi
+    fi
+
+    # Prepare base application isolation directory
+    if [[ ! -d "$apps_dir" ]]; then
+        run_cmd mkdir -p "$apps_dir"
+    fi
+    run_cmd chown root:root "$apps_dir"
+    run_cmd chmod 0751 "$apps_dir"
+    log_ok "Application base directory ready: ${apps_dir} (0751 root:root)."
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    # shellcheck source=../lib/logging.sh
+    source "${SCRIPT_DIR}/lib/logging.sh"
+    # shellcheck source=../lib/validation.sh
+    source "${SCRIPT_DIR}/lib/validation.sh"
+    # shellcheck source=../lib/backup.sh
+    source "${SCRIPT_DIR}/lib/backup.sh"
+    # shellcheck source=../lib/common.sh
+    source "${SCRIPT_DIR}/lib/common.sh"
+    load_configs "${SCRIPT_DIR}/config"
+    module_03_users
+fi

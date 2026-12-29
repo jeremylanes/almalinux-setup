@@ -1,0 +1,40 @@
+SHELL := /usr/bin/env bash
+.DEFAULT_GOAL := help
+
+SH_FILES := setup.sh $(wildcard lib/*.sh) $(wildcard modules/*.sh) $(wildcard tests/*.sh)
+
+.PHONY: help lint test check dry-run report clean
+
+help: ## Show available make targets
+	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z0-9_-]+:.*##/ { printf "  %-14s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+
+lint: ## Run bash syntax checks (and shellcheck if installed)
+	@echo "Running bash -n syntax checks..."
+	@for f in $(SH_FILES); do \
+		bash -n "$$f" || exit 1; \
+	done
+	@if command -v shellcheck >/dev/null 2>&1; then \
+		echo "Running shellcheck..."; \
+		shellcheck -x -S warning $(SH_FILES) templates/profile-aliases.sh; \
+	else \
+		echo "shellcheck not installed; skipped static lint."; \
+	fi
+	@bash -n templates/profile-aliases.sh
+	@echo "Lint checks passed."
+
+test: ## Run automated configuration and idempotency tests
+	@bash tests/test-config.sh
+	@bash tests/test-idempotency.sh
+
+check: ## Run read-only system audit on AlmaLinux 10 host
+	@sudo ./setup.sh --check
+
+dry-run: ## Simulate full bootstrap without modifying the system
+	@sudo ./setup.sh --dry-run
+
+report: ## Generate live verification report
+	@sudo ./setup.sh --report
+
+clean: ## Remove local temporary logs and scratch artifacts
+	@rm -f *.log *.bak *.tmp
+	@rm -rf backups reports

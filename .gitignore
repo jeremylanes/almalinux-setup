@@ -1,0 +1,15 @@
+# Local override configuration (may contain environment-specific values)
+config/local.conf
+
+# Logs, backups, and generated reports
+*.log
+*.bak
+*.tmp
+backups/
+reports/
+
+# OS / editor artifacts
+.DS_Store
+*.swp
+*.swo
+*~

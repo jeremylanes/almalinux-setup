@@ -1,0 +1,12 @@
+# Managed by almalinux-setup. Do not edit manually.
+# Validated with visudo -cf before installation.
+
+Defaults:{{ADMIN_USER}} use_pty
+Defaults:{{ADMIN_USER}} logfile="/var/log/security/sudo.log"
+Defaults:{{ADMIN_USER}} log_input, log_output
+Defaults:{{ADMIN_USER}} passwd_tries=3
+Defaults:{{ADMIN_USER}} timestamp_timeout=5
+Defaults:{{ADMIN_USER}} secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Defaults:{{ADMIN_USER}} env_reset
+
+{{ADMIN_USER}} ALL=(ALL) {{ADMIN_SUDO_SPEC}}

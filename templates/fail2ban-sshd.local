@@ -1,0 +1,19 @@
+# Managed by almalinux-setup. Do not edit manually.
+# Installed to /etc/fail2ban/jail.d/01-almalinux-setup-sshd.local
+# Uses firewallcmd-rich-rules for native firewalld/nftables integration on AlmaLinux 10.
+
+[DEFAULT]
+bantime = {{FAIL2BAN_BANTIME}}
+findtime = {{FAIL2BAN_FINDTIME}}
+maxretry = {{FAIL2BAN_MAXRETRY}}
+ignoreip = {{FAIL2BAN_IGNOREIP}}
+banaction = {{FAIL2BAN_BANACTION}}
+banaction_allports = {{FAIL2BAN_BANACTION}}
+
+[sshd]
+enabled = true
+backend = systemd
+port = {{SSH_PORT}}
+# OpenSSH >= 9.8 (including OpenSSH 9.9 on AlmaLinux 10) splits session handling
+# into sshd-session; match both units in the systemd journal.
+journalmatch = _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session

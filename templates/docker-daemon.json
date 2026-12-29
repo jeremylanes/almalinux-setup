@@ -1,0 +1,12 @@
+{
+  "icc": {{DOCKER_ICC}},
+  "no-new-privileges": {{DOCKER_NO_NEW_PRIVILEGES}},
+  "live-restore": {{DOCKER_LIVE_RESTORE}},
+  "userland-proxy": {{DOCKER_USERLAND_PROXY}},
+  "selinux-enabled": {{DOCKER_SELINUX_ENABLED}},
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "{{DOCKER_LOG_MAX_SIZE}}",
+    "max-file": "{{DOCKER_LOG_MAX_FILE}}"
+  }
+}

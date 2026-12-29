@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+set -Eeuo pipefail
+# =============================================================================
+# modules/02-identity.sh: Persistent server UUID, Marvel name, and hostname
+# =============================================================================
+
+_read_identity_value() {
+    local file="$1"
+    local key="$2"
+    [[ -f "$file" ]] || return 0
+    awk -F'=' -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
+}
+
+# Reusable, testable identity initializer. Never regenerates an existing UUID.
+ensure_server_identity() {
+    local identity_file="${1:-${SERVER_IDENTITY_FILE:-/etc/server-identity}}"
+    local requested_name="${2:-${CLI_SERVER_NAME:-${SERVER_NAME:-}}}"
+    local apply_hostnamectl="${3:-true}"
+
+    local existing_uuid="" existing_name="" existing_hostname=""
+    if [[ -f "$identity_file" ]]; then
+        existing_uuid="$(_read_identity_value "$identity_file" "UUID")"
+        existing_name="$(_read_identity_value "$identity_file" "NAME")"
+        existing_hostname="$(_read_identity_value "$identity_file" "HOSTNAME")"
+    fi
+
+    local final_uuid="$existing_uuid"
+    if [[ -z "$final_uuid" ]]; then
+        if ! command -v uuidgen >/dev/null 2>&1; then
+            log_error "Required command 'uuidgen' not found (install util-linux)."
+            return "$EXIT_PREREQ"
+        fi
+        final_uuid="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+        log_info "Generated new server UUID: ${final_uuid}"
+    else
+        log_ok "Preserving existing server UUID: ${final_uuid}"
+    fi
+
+    local final_name="${existing_name:-$requested_name}"
+    if [[ -z "$final_name" ]]; then
+        if [[ "${NON_INTERACTIVE:-0}" -eq 1 || ! -t 0 ]]; then
+            log_error "Server name is required (use --server-name <name> or set SERVER_NAME in config/server.conf)."
+            return "$EXIT_VALIDATION"
+        fi
+        read -r -p "Enter Marvel-inspired server name (lowercase letters, digits, hyphens): " final_name
+    fi
+
+    final_name="${final_name,,}"
+    if ! validate_hostname "$final_name"; then
+        log_error "Invalid server name '${final_name}'. Must match RFC 1123 hostname label."
+        return "$EXIT_VALIDATION"
+    fi
+
+    local final_hostname="${existing_hostname:-$final_name}"
+    if [[ -n "${SERVER_DOMAIN:-}" && "$final_hostname" != *.* ]]; then
+        final_hostname="${final_name}"
+    fi
+
+    local tmp_id
+    tmp_id="$(mktemp)"
+    register_temp_path "$tmp_id"
+    cat >"$tmp_id" <<EOF
+UUID=${final_uuid}
+NAME=${final_name}
+HOSTNAME=${final_hostname}
+EOF
+
+    write_file_atomic "$tmp_id" "$identity_file" 0644 root:root
+    rm -f "$tmp_id"
+
+    if [[ "$apply_hostnamectl" == "true" ]]; then
+        if command -v hostnamectl >/dev/null 2>&1; then
+            local current_host
+            current_host="$(hostnamectl --static 2>/dev/null || hostname -s 2>/dev/null || true)"
+            if [[ "$current_host" != "$final_hostname" ]]; then
+                run_cmd hostnamectl set-hostname "$final_hostname"
+                log_ok "Hostname set to '${final_hostname}'."
+            else
+                log_ok "Hostname already set to '${final_hostname}'."
+            fi
+        fi
+
+        if [[ -f /etc/hosts ]]; then
+            if grep -Eq "^127\.0\.1\.1[[:space:]]+${final_hostname}([[:space:]]|$)" /etc/hosts; then
+                log_debug "/etc/hosts already contains 127.0.1.1 ${final_hostname}"
+            elif [[ "$DRY_RUN" -eq 1 ]]; then
+                log_dryrun "Would update /etc/hosts with 127.0.1.1 ${final_hostname}"
+            else
+                local tmp_hosts
+                tmp_hosts="$(mktemp)"
+                register_temp_path "$tmp_hosts"
+                awk -v h="$final_hostname" '
+                    BEGIN { done = 0 }
+                    /^127\.0\.1\.1[[:space:]]+/ { print "127.0.1.1 " h; done = 1; next }
+                    { print }
+                    END { if (!done) print "127.0.1.1 " h }
+                ' /etc/hosts >"$tmp_hosts"
+                write_file_atomic "$tmp_hosts" "/etc/hosts" 0644 root:root
+                rm -f "$tmp_hosts"
+            fi
+        fi
+    fi
+
+    log_ok "Server identity verified (${identity_file}): UUID=${final_uuid} NAME=${final_name}"
+}
+
+module_02_identity() {
+    log_section "Module 02: Server Identity"
+    ensure_server_identity "${SERVER_IDENTITY_FILE:-/etc/server-identity}" "${CLI_SERVER_NAME:-${SERVER_NAME:-}}" "true"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    # shellcheck source=../lib/logging.sh
+    source "${SCRIPT_DIR}/lib/logging.sh"
+    # shellcheck source=../lib/validation.sh
+    source "${SCRIPT_DIR}/lib/validation.sh"
+    # shellcheck source=../lib/backup.sh
+    source "${SCRIPT_DIR}/lib/backup.sh"
+    # shellcheck source=../lib/common.sh
+    source "${SCRIPT_DIR}/lib/common.sh"
+    load_configs "${SCRIPT_DIR}/config"
+    module_02_identity
+fi
