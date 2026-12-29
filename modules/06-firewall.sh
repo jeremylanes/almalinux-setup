@@ -90,18 +90,29 @@ detect_active_ssh_ports() {
     printf '%s\n' "${ports[@]}"
 }
 
-# Snapshot existing firewalld configuration files and nftables state for rollback.
-_backup_firewall_state() {
+# Back up firewalld config and zone XML files, explicitly tracking the target
+# zone XML even if absent pre-run (fresh AlmaLinux 10 uses /usr/lib/firewalld/
+# until first permanent write) so rollback cleanly removes newly created XML.
+backup_firewall_zone_files() {
+    local zone="${1:-${FIREWALL_DEFAULT_ZONE:-public}}"
+    local fw_etc_dir="${2:-/etc/firewalld}"
     local f
-    if [[ -f /etc/firewalld/firewalld.conf ]]; then
-        backup_file /etc/firewalld/firewalld.conf
+    if [[ -f "${fw_etc_dir}/firewalld.conf" ]]; then
+        backup_file "${fw_etc_dir}/firewalld.conf"
     fi
-    if [[ -d /etc/firewalld/zones ]]; then
-        for f in /etc/firewalld/zones/*.xml; do
+    if [[ -d "${fw_etc_dir}/zones" ]]; then
+        for f in "${fw_etc_dir}/zones/"*.xml; do
             [[ -e "$f" ]] || continue
             backup_file "$f"
         done
     fi
+    backup_file "${fw_etc_dir}/zones/${zone}.xml"
+}
+
+# Snapshot existing firewalld configuration files and nftables state for rollback.
+_backup_firewall_state() {
+    local zone="${1:-${FIREWALL_DEFAULT_ZONE:-public}}"
+    backup_firewall_zone_files "$zone" "/etc/firewalld"
     if [[ -n "${BACKUP_SESSION_DIR:-}" && -d "${BACKUP_SESSION_DIR}" ]]; then
         firewall-cmd --list-all-zones >"${BACKUP_SESSION_DIR}/firewalld-zones-before.txt" 2>&1 || true
         if command -v nft >/dev/null 2>&1; then
@@ -287,7 +298,9 @@ firewall_audit_extended_state() {
             [[ -z "$tline" ]] && continue
             if [[ "$tline" == "table inet firewalld" ]]; then
                 _FW_KEPT_LOG+=("nftables: ${tline}")
-            elif [[ "$tline" == *"docker"* || "$tline" == "table ip filter" || "$tline" == "table ip nat" || "$tline" == "table ip6 filter" || "$tline" == "table ip6 nat" ]]; then
+            elif [[ "$tline" == *"docker"* \
+                || "$tline" == "table ip filter" || "$tline" == "table ip nat" || "$tline" == "table ip raw" \
+                || "$tline" == "table ip6 filter" || "$tline" == "table ip6 nat" || "$tline" == "table ip6 raw" ]]; then
                 _FW_CONTROLLED_LOG+=("nftables (Docker/compat): ${tline}")
                 _FW_LIMITATIONS_LOG+=("Docker/netfilter table '${tline}' operates outside firewalld zone INPUT filtering; bind internal containers to 127.0.0.1.")
             else
@@ -791,7 +804,7 @@ module_06_firewall() {
     fi
 
     # Back up existing firewalld config and snapshot rulesets before modification
-    _backup_firewall_state
+    _backup_firewall_state "$zone"
 
     firewall-cmd --set-default-zone="$zone" >/dev/null
     firewall_reconcile_zone "$zone" "$target_policy" "${allowed_services[*]}" "${allowed_ports[*]}" || {

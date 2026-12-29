@@ -123,6 +123,7 @@ module_01_system() {
     log_section "Module 01: Base System & Time Synchronization"
 
     local core_pkgs=(
+        sudo
         dnf-plugins-core
         util-linux
         acl

@@ -90,11 +90,13 @@ verify_docker_firewall_config() {
 
 # Validate Docker published container ports from tab-separated lines:
 #   <container_name>\t<image>\t<ports>
-# Fails (return 1) if ANY wildcard-published port (0.0.0.0 / [::] / ::) is:
-#   - outside DOCKER_PUBLIC_PROXY_PORTS (default: 80 443), OR
-#   - published by a container whose image repository (before :tag or @digest) is
-#     NOT in DOCKER_PUBLIC_PROXY_IMAGES (Traefik).
-# Loopback binds (127.0.0.1 / [::1]) and private container networks pass cleanly.
+# Fails (return 1) if ANY non-loopback host binding (0.0.0.0 / [::] / :: / explicit
+# host IPv4 or IPv6) publishes:
+#   - a port range, OR
+#   - a port outside DOCKER_PUBLIC_PROXY_PORTS (default: 80 443), OR
+#   - any allowed port from a container whose image repository (before :tag or @digest)
+#     is NOT in DOCKER_PUBLIC_PROXY_IMAGES (Traefik).
+# Loopback binds (127.0.0.1 / [::1] / ::1) and private container networks pass cleanly.
 # Exported for unit testing and reused by 15-validation.sh and VM tests.
 validate_docker_published_ports_lines() {
     local lines="$1"
@@ -111,7 +113,7 @@ validate_docker_published_ports_lines() {
     fi
 
     local violations=0
-    local cname cimage cimage_repo ports mapping host_port port_allowed img_allowed ap ai
+    local cname cimage cimage_repo ports mapping bind_ip host_port port_range port_allowed img_allowed ap ai
     while IFS=$'\t' read -r cname cimage ports; do
         [[ -z "$cname" || -z "$ports" ]] && continue
         cimage_repo="${cimage%%[:@]*}"
@@ -125,8 +127,22 @@ validate_docker_published_ports_lines() {
         IFS=',' read -r -a _pmaps <<<"$ports"
         for mapping in "${_pmaps[@]}"; do
             mapping="${mapping#"${mapping%%[![:space:]]*}"}"
-            if [[ "$mapping" =~ ^(0\.0\.0\.0|\[::\]|::):([0-9]+)- ]]; then
-                host_port="${BASH_REMATCH[2]}"
+            if [[ "$mapping" =~ ^(\[[^]]+\]|::1|::|[0-9]{1,3}(\.[0-9]{1,3}){3}|[0-9a-fA-F:]+):([0-9]+)(-[0-9]+)?-\> ]]; then
+                bind_ip="${BASH_REMATCH[1]}"
+                host_port="${BASH_REMATCH[3]}"
+                port_range="${BASH_REMATCH[4]}"
+
+                # Loopback-only bindings are safe
+                if [[ "$bind_ip" == 127.* || "$bind_ip" == "[::1]" || "$bind_ip" == "::1" ]]; then
+                    continue
+                fi
+
+                if [[ -n "$port_range" ]]; then
+                    log_error "Unauthorized public Docker port range: container '${cname}' (image=${cimage}) publishes ${host_port}${port_range} on ${bind_ip} (${mapping})."
+                    violations=$((violations + 1))
+                    continue
+                fi
+
                 port_allowed=0
                 for ap in "${allowed_ports[@]}"; do
                     if [[ "$host_port" == "$ap" ]]; then
@@ -135,10 +151,10 @@ validate_docker_published_ports_lines() {
                     fi
                 done
                 if [[ "$port_allowed" -eq 0 ]]; then
-                    log_error "Unauthorized public Docker port: container '${cname}' (image=${cimage}) publishes port ${host_port} on wildcard (${mapping}). Bind internal services to 127.0.0.1 or private Compose networks."
+                    log_error "Unauthorized public Docker port: container '${cname}' (image=${cimage}) publishes port ${host_port} on ${bind_ip} (${mapping}). Bind internal services to 127.0.0.1 or private Compose networks."
                     violations=$((violations + 1))
                 elif [[ "$img_allowed" -eq 0 ]]; then
-                    log_error "Unauthorized proxy port binding: non-Traefik container '${cname}' (image=${cimage}) publishes public port ${host_port} (${mapping}). Only Traefik (${allowed_images_str}) may bind public ports ${allowed_ports_str}."
+                    log_error "Unauthorized proxy port binding: non-Traefik container '${cname}' (image=${cimage}) publishes public port ${host_port} on ${bind_ip} (${mapping}). Only Traefik (${allowed_images_str}) may bind public ports ${allowed_ports_str}."
                     violations=$((violations + 1))
                 fi
             fi

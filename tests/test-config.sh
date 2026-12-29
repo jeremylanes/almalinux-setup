@@ -69,6 +69,13 @@ done
 
 printf '\n=== 2. Configuration Static Validation & Invariants ===\n'
 assert_ok "load_configs on default config/" load_configs "${SCRIPT_DIR}/config"
+assert_eq "ADMIN_SUDO_NOPASSWD defaults to false (secure production default)" "false" "${ADMIN_SUDO_NOPASSWD:-}"
+assert_ok "SSH_PREFERRED_PUBKEY_ALGS includes ssh-ed25519, ecdsa, and sk-ssh-ed25519" \
+    bash -c "[[ '${SSH_PREFERRED_PUBKEY_ALGS:-}' == *'ssh-ed25519'* && '${SSH_PREFERRED_PUBKEY_ALGS:-}' == *'ecdsa-sha2-nistp256'* && '${SSH_PREFERRED_PUBKEY_ALGS:-}' == *'sk-ssh-ed25519@openssh.com'* ]]"
+assert_ok "modules/01-system.sh explicitly installs sudo in core_pkgs" \
+    grep -Eq '^[[:space:]]+sudo$' "${SCRIPT_DIR}/modules/01-system.sh"
+assert_ok "install.sh header quick-start documents pinned --ref and --sha256" \
+    bash -c "head -n 25 '${SCRIPT_DIR}/install.sh' | grep -Fq -- '--ref' && head -n 25 '${SCRIPT_DIR}/install.sh' | grep -Fq -- '--sha256'"
 
 # Negative test: reject command substitution in config file
 BAD_CONF="${TMP_TEST_DIR}/bad-exec.conf"

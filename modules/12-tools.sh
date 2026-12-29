@@ -429,7 +429,15 @@ _install_herdr() {
         fi
     fi
 
-    if ! "$bin_file" --version >/dev/null 2>&1; then
+    # Smoke-test the downloaded binary as unprivileged user 'nobody' when root
+    local ver_rc=0
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]] && command -v runuser >/dev/null 2>&1 && id nobody >/dev/null 2>&1; then
+        chmod 0755 "$tmp_dir"
+        runuser -u nobody -- "$bin_file" --version >/dev/null 2>&1 || ver_rc=$?
+    else
+        "$bin_file" --version >/dev/null 2>&1 || ver_rc=$?
+    fi
+    if [[ "$ver_rc" -ne 0 ]]; then
         log_error "Downloaded Herdr binary failed execution check (--version)."
         [[ "${HERDR_OPTIONAL:-false}" == "true" ]] && return 0
         return "$EXIT_VALIDATION"

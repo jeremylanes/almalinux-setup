@@ -155,6 +155,34 @@ revoke_directory_access() {
     log_ok "Revoked POSIX ACL on ${target_dir} from '${username}'."
 }
 
+# Verify an existing sudo target binary/script cannot be tampered with by
+# non-root users (must not be group/world-writable; must be owned by root when root).
+verify_sudo_command_ownership() {
+    local cmd_path="$1"
+    if [[ ! -e "$cmd_path" ]]; then
+        return 0
+    fi
+    if [[ -L "$cmd_path" ]]; then
+        log_error "Refusing sudo target symlink: ${cmd_path}"
+        return 1
+    fi
+    local mode
+    mode="$(stat -c '%a' "$cmd_path" 2>/dev/null || echo '777')"
+    if (( (8#${mode} & 8#022) != 0 )); then
+        log_error "Refusing group/world-writable sudo target '${cmd_path}' (mode=${mode})."
+        return 1
+    fi
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        local owner
+        owner="$(stat -c '%U' "$cmd_path" 2>/dev/null || echo '')"
+        if [[ "$owner" != "root" ]]; then
+            log_error "Refusing sudo target '${cmd_path}' not owned by root (owner=${owner})."
+            return 1
+        fi
+    fi
+    return 0
+}
+
 grant_sudo_command() {
     local username="$1"
     local cmd_path="$2"
@@ -163,6 +191,7 @@ grant_sudo_command() {
     validate_username "$username" || return "$EXIT_VALIDATION"
     validate_username "$run_as" || return "$EXIT_VALIDATION"
     validate_sudo_command "$cmd_path" || return "$EXIT_VALIDATION"
+    verify_sudo_command_ownership "$cmd_path" || return "$EXIT_VALIDATION"
     require_cmd visudo || return "$EXIT_PREREQ"
 
     local sudo_file="/etc/sudoers.d/20-user-${username}"

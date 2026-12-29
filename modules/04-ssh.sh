@@ -98,6 +98,45 @@ verify_ssh_key_permissions() {
     return 0
 }
 
+# Verify that at least one authorized SSH key in authorized_keys is permitted by
+# the effective PubkeyAcceptedAlgorithms CSV list (prevents ECDSA / FIDO2 lockout).
+verify_admin_key_alg_permitted() {
+    local auth_keys="$1"
+    local allowed_csv="$2"
+
+    if [[ ! -s "$auth_keys" || -z "$allowed_csv" ]]; then
+        log_error "LOCKOUT PREVENTION: Missing authorized_keys or PubkeyAcceptedAlgorithms list."
+        return 1
+    fi
+
+    local allowed_arr=()
+    IFS=',' read -r -a allowed_arr <<<"$allowed_csv"
+
+    local line key_type alg
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        key_type="$(awk '{print $1}' <<<"$line")"
+        [[ -z "$key_type" ]] && continue
+        if [[ "$key_type" == "ssh-rsa" ]]; then
+            for alg in "${allowed_arr[@]}"; do
+                if [[ "$alg" == "rsa-sha2-512" || "$alg" == "rsa-sha2-256" ]]; then
+                    return 0
+                fi
+            done
+        else
+            for alg in "${allowed_arr[@]}"; do
+                if [[ "$alg" == "$key_type" ]]; then
+                    return 0
+                fi
+            done
+        fi
+    done <"$auth_keys"
+
+    log_error "LOCKOUT PREVENTION: No key in ${auth_keys} is permitted by PubkeyAcceptedAlgorithms (${allowed_csv})."
+    return 1
+}
+
 _pre_lockout_gate() {
     local admin_user="${ADMIN_USER:-lane}"
     local ssh_group="${SSH_ALLOW_GROUP:-ssh-users}"
@@ -242,15 +281,20 @@ module_04_ssh() {
     fi
 
     # Build verified algorithm lists from live OpenSSH capabilities
-    local kex_list ciphers_list macs_list hostkey_list
+    local kex_list ciphers_list macs_list hostkey_list pubkey_list
     kex_list="$(_filter_supported_algorithms kex "${SSH_PREFERRED_KEX}")"
     ciphers_list="$(_filter_supported_algorithms cipher "${SSH_PREFERRED_CIPHERS}")"
     macs_list="$(_filter_supported_algorithms mac "${SSH_PREFERRED_MACS}")"
     hostkey_list="$(_filter_supported_algorithms sig "${SSH_PREFERRED_HOSTKEY_ALGS}")"
+    pubkey_list="$(_filter_supported_algorithms sig "${SSH_PREFERRED_PUBKEY_ALGS:-${SSH_PREFERRED_HOSTKEY_ALGS}}")"
 
-    if [[ -z "$kex_list" || -z "$ciphers_list" || -z "$macs_list" || -z "$hostkey_list" ]]; then
+    if [[ -z "$kex_list" || -z "$ciphers_list" || -z "$macs_list" || -z "$hostkey_list" || -z "$pubkey_list" ]]; then
         log_error "Failed to intersect preferred SSH algorithms with live 'ssh -Q' capabilities."
         return "$EXIT_VALIDATION"
+    fi
+
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        verify_admin_key_alg_permitted "/home/${ADMIN_USER:-lane}/.ssh/authorized_keys" "$pubkey_list" || return "$EXIT_VALIDATION"
     fi
 
     # Detect hybrid post-quantum KEX availability without silent downgrade
@@ -298,7 +342,7 @@ module_04_ssh() {
         "SSH_CIPHERS=${ciphers_list}" \
         "SSH_MACS=${macs_list}" \
         "SSH_HOSTKEY_ALGORITHMS=${hostkey_list}" \
-        "SSH_PUBKEY_ALGORITHMS=${hostkey_list}"
+        "SSH_PUBKEY_ALGORITHMS=${pubkey_list}"
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
         log_dryrun "Would ensure port ${ssh_port}/tcp is permitted, install ${dropin}, validate with 'sshd -t' and 'sshd -T', and reload sshd."
@@ -328,10 +372,16 @@ module_04_ssh() {
     log_ok "Verified /etc/pam.d/sshd stack (UsePAM yes)."
 
     # Verify all effective runtime directives via sshd -T
-    local eff
+    local eff eff_pubkey_algs
     eff="$(sshd -T 2>/dev/null)"
     if ! verify_sshd_effective_config "$eff" "$ssh_port" "${SSH_MAX_AUTH_TRIES}" "${SSH_LOGIN_GRACE_TIME}" "${SSH_ALLOW_GROUP:-ssh-users}"; then
         log_error "Effective sshd -T verification failed. Rolling back ${dropin}."
+        rollback_file "$dropin" || true
+        return "$EXIT_VALIDATION"
+    fi
+    eff_pubkey_algs="$(printf '%s\n' "$eff" | awk '/^pubkeyacceptedalgorithms /{print $2; exit}')"
+    if ! verify_admin_key_alg_permitted "/home/${ADMIN_USER:-lane}/.ssh/authorized_keys" "$eff_pubkey_algs"; then
+        log_error "Effective sshd -T PubkeyAcceptedAlgorithms does not permit admin SSH key. Rolling back ${dropin}."
         rollback_file "$dropin" || true
         return "$EXIT_VALIDATION"
     fi

@@ -12,6 +12,27 @@ _read_identity_value() {
     awk -F'=' -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
 }
 
+# Prevent cloud-init (present on most VPS platforms) from reverting the
+# configured hostname after reboot. No-op if cloud-init directory is absent.
+ensure_cloud_init_preserve_hostname() {
+    local cloud_dir="${1:-/etc/cloud}"
+    if [[ ! -d "$cloud_dir" ]]; then
+        return 0
+    fi
+
+    local dropin="${cloud_dir}/cloud.cfg.d/99-almalinux-setup-preserve-hostname.cfg"
+    local tmp_ci
+    tmp_ci="$(mktemp)"
+    register_temp_path "$tmp_ci"
+    cat >"$tmp_ci" <<'EOF'
+# Managed by almalinux-setup. Prevent cloud-init from reverting hostname on reboot.
+preserve_hostname: true
+EOF
+    write_file_atomic "$tmp_ci" "$dropin" 0644 root:root
+    rm -f "$tmp_ci"
+    log_ok "Configured cloud-init hostname persistence: ${dropin}"
+}
+
 # Reusable, testable identity initializer. Never regenerates an existing UUID.
 ensure_server_identity() {
     local identity_file="${1:-${SERVER_IDENTITY_FILE:-/etc/server-identity}}"
@@ -124,6 +145,8 @@ EOF
                 rm -f "$tmp_hosts"
             fi
         fi
+
+        ensure_cloud_init_preserve_hostname "/etc/cloud"
     fi
 
     log_ok "Server identity verified (${identity_file}): UUID=${final_uuid} NAME=${final_name}"

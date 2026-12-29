@@ -8,13 +8,14 @@ set -Eeuo pipefail
 # integrity and Bash syntax, executes setup.sh directly, and removes the
 # temporary files on exit (leaves nothing installed in /opt or /usr/local).
 #
-# Quick one-shot execution on a fresh AlmaLinux 10 server (interactive):
+# Quick one-shot execution on a fresh AlmaLinux 10 server (pinned production):
 #   curl -fsSL --proto '=https' --tlsv1.2 \
-#     https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \
+#     https://raw.githubusercontent.com/jeremylanes/almalinux-setup/<tag-or-sha>/install.sh \
 #     -o /tmp/almalinux-setup.sh \
-#   && sudo bash /tmp/almalinux-setup.sh ; \
+#   && sudo bash /tmp/almalinux-setup.sh --ref <tag-or-sha> --sha256 <64-hex> ; \
 #   rm -f /tmp/almalinux-setup.sh
 #
+# Dev/testing on mutable main requires explicit opt-in: --allow-unverified.
 # Pass --keep only if you want to keep /opt/almalinux-setup installed on disk.
 # =============================================================================
 

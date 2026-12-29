@@ -46,8 +46,10 @@
 
 # --- Logins, Logouts & Session Events ---
 -w /var/log/lastlog -p wa -k logins
+-w /var/lib/lastlog/ -p wa -k logins
 -w /run/faillock/ -p wa -k logins
 -w /var/log/wtmp -p wa -k session
+-w /var/lib/wtmpdb/ -p wa -k session
 -w /var/log/btmp -p wa -k session
 -w /run/utmp -p wa -k session
 

@@ -213,6 +213,45 @@ assert_ok "firewall audit recorded blocking finding for non-default active zone 
 assert_ok "firewall audit inspected custom policy 'custom-allow' and flagged blocker" grep -Fq "Custom firewalld policy 'custom-allow'" <<<"${_FW_AUDIT_BLOCKERS[*]}"
 assert_ok "firewall audit recorded blocker for unpruned permanent permissive rich-rule" grep -Fq "Permanent permissive rich-rule in zone 'public'" <<<"${_FW_AUDIT_BLOCKERS[*]}"
 
+# Test nftables audit: Docker 28+ raw tables allowed under Docker/compat, rogue tables fail closed
+cat >"${TMP_DIR}/bin/nft" <<'MOCKNFT'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "list" && "${2:-}" == "tables" ]]; then
+    printf 'table inet firewalld\ntable ip filter\ntable ip nat\ntable ip raw\ntable ip6 filter\ntable ip6 nat\ntable ip6 raw\n'
+    if [[ "${NFT_INCLUDE_ROGUE:-0}" -eq 1 ]]; then
+        printf 'table inet rogue_bypass\n'
+    fi
+elif [[ "${1:-}" == "list" && "${2:-}" == "table" ]]; then
+    printf 'table inet rogue_bypass {\n  chain input {\n    accept\n  }\n}\n'
+fi
+MOCKNFT
+chmod +x "${TMP_DIR}/bin/nft"
+
+_fw_reset_report_buffers
+NFT_INCLUDE_ROGUE=0 firewall_audit_extended_state "public" >/dev/null 2>&1 || true
+assert_fail "firewall audit allows Docker 28+ table ip raw / ip6 raw without nftables blocker" \
+    grep -Fq "Unmanaged external nftables table" <<<"${_FW_AUDIT_BLOCKERS[*]}"
+assert_ok "firewall audit records Docker raw table under controlled Docker/compat" \
+    grep -Fq "nftables (Docker/compat): table ip raw" <<<"${_FW_CONTROLLED_LOG[*]}"
+
+_fw_reset_report_buffers
+NFT_INCLUDE_ROGUE=1 firewall_audit_extended_state "public" >/dev/null 2>&1 || true
+assert_ok "firewall audit flags unmanaged external nftables table as blocker" \
+    grep -Fq "Unmanaged external nftables table 'table inet rogue_bypass'" <<<"${_FW_AUDIT_BLOCKERS[*]}"
+
+# Test firewall rollback tracks absent <zone>.xml so newly created zone XML is removed on rollback
+FW_RB_ROOT="${TMP_DIR}/fake-etc-firewalld"
+mkdir -p "${FW_RB_ROOT}/zones"
+printf 'FirewallBackend=nftables\n' >"${FW_RB_ROOT}/firewalld.conf"
+BACKUP_SESSION_DIR=""
+init_backup_session
+assert_ok "backup_firewall_zone_files records absent public.xml for rollback" \
+    backup_firewall_zone_files "public" "${FW_RB_ROOT}"
+printf '<zone><service name="ssh"/></zone>\n' >"${FW_RB_ROOT}/zones/public.xml"
+assert_ok "newly created public.xml exists before rollback" test -f "${FW_RB_ROOT}/zones/public.xml"
+assert_ok "rollback_session succeeds for firewall zone XML" rollback_session "$BACKUP_SESSION_DIR"
+assert_fail "rollback removes newly created public.xml that did not exist pre-run" test -e "${FW_RB_ROOT}/zones/public.xml"
+
 # Test primary network interface detection via mocked ip command
 cat >"${TMP_DIR}/bin/ip" <<'MOCKIP'
 #!/usr/bin/env bash
@@ -294,6 +333,25 @@ assert_ok "verify_sshd_pam_config accepts valid PAM stack" verify_sshd_pam_confi
 assert_fail "verify_sshd_pam_config rejects stack missing account/session" verify_sshd_pam_config "$BAD_PAM"
 assert_fail "verify_sshd_pam_config rejects missing PAM file" verify_sshd_pam_config "${TMP_DIR}/nonexistent-pam"
 
+# Test PubkeyAcceptedAlgorithms anti-lockout gate for Ed25519, ECDSA, FIDO2 (sk-*), and RSA
+AK_ED="${TMP_DIR}/ak-ed25519"
+AK_ECDSA="${TMP_DIR}/ak-ecdsa"
+AK_SK="${TMP_DIR}/ak-sk"
+AK_RSA="${TMP_DIR}/ak-rsa"
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@ed\n' >"$AK_ED"
+printf 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBDummyKeyData test@ecdsa\n' >"$AK_ECDSA"
+printf 'sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDummyKeyData test@sk\n' >"$AK_SK"
+printf 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDummyKeyData test@rsa\n' >"$AK_RSA"
+FULL_PUBKEY_ALGS="ssh-ed25519,sk-ssh-ed25519@openssh.com,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256"
+NARROW_PUBKEY_ALGS="ssh-ed25519,rsa-sha2-512,rsa-sha2-256"
+
+assert_ok "verify_admin_key_alg_permitted accepts ed25519 with full list" verify_admin_key_alg_permitted "$AK_ED" "$FULL_PUBKEY_ALGS"
+assert_ok "verify_admin_key_alg_permitted accepts ecdsa-sha2-nistp256 with full list" verify_admin_key_alg_permitted "$AK_ECDSA" "$FULL_PUBKEY_ALGS"
+assert_ok "verify_admin_key_alg_permitted accepts sk-ssh-ed25519@openssh.com with full list" verify_admin_key_alg_permitted "$AK_SK" "$FULL_PUBKEY_ALGS"
+assert_ok "verify_admin_key_alg_permitted accepts ssh-rsa via rsa-sha2-512" verify_admin_key_alg_permitted "$AK_RSA" "$NARROW_PUBKEY_ALGS"
+assert_fail "verify_admin_key_alg_permitted blocks ecdsa lockout when missing from PubkeyAcceptedAlgorithms" verify_admin_key_alg_permitted "$AK_ECDSA" "$NARROW_PUBKEY_ALGS"
+assert_fail "verify_admin_key_alg_permitted blocks FIDO2 sk-* lockout when missing from PubkeyAcceptedAlgorithms" verify_admin_key_alg_permitted "$AK_SK" "$NARROW_PUBKEY_ALGS"
+
 printf '\n=== 4. Automatic Rollback on Simulated Module Failure ===\n'
 RB_TARGET="${TMP_DIR}/rb-existing.conf"
 RB_NEW="${TMP_DIR}/rb-created.conf"
@@ -331,16 +389,22 @@ printf '\n=== 5. Conditional Auditd Watch Path Filtering ===\n'
 # shellcheck source=../modules/09-audit.sh
 source "${SCRIPT_DIR}/modules/09-audit.sh"
 AUDIT_ROOT="${TMP_DIR}/fake-root"
-mkdir -p "${AUDIT_ROOT}/etc"
+mkdir -p "${AUDIT_ROOT}/etc" "${AUDIT_ROOT}/var/lib/wtmpdb" "${AUDIT_ROOT}/var/lib/lastlog"
 touch "${AUDIT_ROOT}/etc/passwd"
 AUDIT_RULES="${TMP_DIR}/test.rules"
 cat >"$AUDIT_RULES" <<'EOF'
 -w /etc/passwd -p wa -k identity
 -w /usr/bin/docker -p x -k docker_exec
+-w /var/lib/wtmpdb/ -p wa -k session
+-w /var/lib/lastlog/ -p wa -k logins
 EOF
 filter_existing_audit_watch_rules "$AUDIT_RULES" "$AUDIT_ROOT"
 assert_ok "existing watch path /etc/passwd kept active" grep -Fxq -- "-w /etc/passwd -p wa -k identity" "$AUDIT_RULES"
 assert_ok "absent watch path /usr/bin/docker safely commented out" grep -Fxq -- "# [path absent] -w /usr/bin/docker -p x -k docker_exec" "$AUDIT_RULES"
+assert_ok "existing AlmaLinux 10 wtmpdb watch kept active" grep -Fxq -- "-w /var/lib/wtmpdb/ -p wa -k session" "$AUDIT_RULES"
+assert_ok "existing AlmaLinux 10 lastlog2 watch kept active" grep -Fxq -- "-w /var/lib/lastlog/ -p wa -k logins" "$AUDIT_RULES"
+assert_ok "auditd-hardening.rules template watches /var/lib/wtmpdb/" grep -Fq -- "-w /var/lib/wtmpdb/ -p wa -k session" "${SCRIPT_DIR}/templates/auditd-hardening.rules"
+assert_ok "auditd-hardening.rules template watches /var/lib/lastlog/" grep -Fq -- "-w /var/lib/lastlog/ -p wa -k logins" "${SCRIPT_DIR}/templates/auditd-hardening.rules"
 
 printf '\n=== 6. Herdr Origin & SHA-256 Integrity Guards ===\n'
 # shellcheck source=../modules/12-tools.sh
@@ -379,15 +443,21 @@ assert_ok "verify_docker_socket_permissions accepts mode 0660" verify_docker_soc
 chmod 0666 "$FAKE_SOCK"
 assert_fail "verify_docker_socket_permissions rejects world-accessible 0666" verify_docker_socket_permissions "$FAKE_SOCK"
 
-# Strict Docker published-port policy: only Traefik may bind wildcard 80/443
-GOOD_DOCKER_PORTS="$(printf 'traefik\ttraefik:v3.2\t0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp\napi\tmyapp:1.0\t127.0.0.1:8000->8000/tcp\n')"
+# Strict Docker published-port policy: only Traefik may bind non-loopback 80/443
+GOOD_DOCKER_PORTS="$(printf 'traefik\ttraefik:v3.2\t0.0.0.0:80->80/tcp, [::]:443->443/tcp, :::443->443/tcp\napi\tmyapp:1.0\t127.0.0.1:8000->8000/tcp, [::1]:8001->8001/tcp\n')"
 BAD_NON_TRAEFIK_80="$(printf 'web\tnginx:latest\t0.0.0.0:80->80/tcp\n')"
 BAD_INTERNAL_PORT="$(printf 'redis\tredis:7\t0.0.0.0:6379->6379/tcp\n')"
 BAD_TRAEFIK_DASH="$(printf 'traefik\ttraefik:v3.2\t0.0.0.0:8080->8080/tcp\n')"
+BAD_PUBLIC_IPV4="$(printf 'db\tpostgres:17\t203.0.113.10:5432->5432/tcp\n')"
+BAD_PUBLIC_IPV6="$(printf 'cache\tredis:7\t[2a02:c207:2388:5950::1]:6379->6379/tcp\n')"
+BAD_PORT_RANGE="$(printf 'traefik\ttraefik:v3.2\t0.0.0.0:80-81->80-81/tcp\n')"
 assert_ok "validate_docker_published_ports_lines allows Traefik 80/443 + loopback internal port" validate_docker_published_ports_lines "$GOOD_DOCKER_PORTS"
 assert_fail "validate_docker_published_ports_lines rejects non-Traefik container binding 80" validate_docker_published_ports_lines "$BAD_NON_TRAEFIK_80"
 assert_fail "validate_docker_published_ports_lines rejects internal port 6379 on 0.0.0.0" validate_docker_published_ports_lines "$BAD_INTERNAL_PORT"
 assert_fail "validate_docker_published_ports_lines rejects Traefik dashboard 8080 on 0.0.0.0" validate_docker_published_ports_lines "$BAD_TRAEFIK_DASH"
+assert_fail "validate_docker_published_ports_lines rejects explicit public IPv4 bind 203.0.113.10:5432" validate_docker_published_ports_lines "$BAD_PUBLIC_IPV4"
+assert_fail "validate_docker_published_ports_lines rejects explicit public IPv6 bind [2a02:...]:6379" validate_docker_published_ports_lines "$BAD_PUBLIC_IPV6"
+assert_fail "validate_docker_published_ports_lines rejects port range 80-81 even on Traefik" validate_docker_published_ports_lines "$BAD_PORT_RANGE"
 
 printf '\n=== 8. Identity SERVER_DOMAIN FQDN & Users RBAC Safety ===\n'
 # shellcheck source=../modules/02-identity.sh
@@ -400,6 +470,30 @@ SERVER_DOMAIN="prod.internal" ensure_server_identity "$FQDN_FILE" "shuri" "false
 assert_eq "FQDN hostname constructed from NAME + SERVER_DOMAIN" "shuri.prod.internal" "$(awk -F= '$1=="HOSTNAME"{print $2}' "$FQDN_FILE")"
 SERVER_DOMAIN="other.internal" ensure_server_identity "$FQDN_FILE" "vision" "false" >/dev/null
 assert_eq "existing FQDN hostname preserved on re-run" "shuri.prod.internal" "$(awk -F= '$1=="HOSTNAME"{print $2}' "$FQDN_FILE")"
+
+# Test cloud-init preserve_hostname drop-in behavior
+CLOUD_DIR="${TMP_DIR}/fake-etc-cloud"
+mkdir -p "${CLOUD_DIR}"
+BACKUP_SESSION_DIR=""
+init_backup_session
+assert_ok "ensure_cloud_init_preserve_hostname writes drop-in when /etc/cloud exists" \
+    ensure_cloud_init_preserve_hostname "${CLOUD_DIR}"
+assert_ok "cloud-init drop-in sets preserve_hostname: true" \
+    grep -Fxq "preserve_hostname: true" "${CLOUD_DIR}/cloud.cfg.d/99-almalinux-setup-preserve-hostname.cfg"
+NO_CLOUD_DIR="${TMP_DIR}/no-such-cloud-dir"
+assert_ok "ensure_cloud_init_preserve_hostname skips cleanly when /etc/cloud absent" \
+    ensure_cloud_init_preserve_hostname "${NO_CLOUD_DIR}"
+assert_fail "ensure_cloud_init_preserve_hostname does not create absent /etc/cloud" test -e "${NO_CLOUD_DIR}"
+
+# Test sudo command target ownership/writability safety check
+SAFE_CMD="${TMP_DIR}/safe-cmd.sh"
+WRITABLE_CMD="${TMP_DIR}/writable-cmd.sh"
+printf '#!/usr/bin/env bash\necho ok\n' >"$SAFE_CMD"
+printf '#!/usr/bin/env bash\necho bad\n' >"$WRITABLE_CMD"
+chmod 0755 "$SAFE_CMD"
+chmod 0775 "$WRITABLE_CMD"
+assert_ok "verify_sudo_command_ownership accepts non-group/world-writable 0755 target" verify_sudo_command_ownership "$SAFE_CMD"
+assert_fail "verify_sudo_command_ownership rejects group-writable 0775 target" verify_sudo_command_ownership "$WRITABLE_CMD"
 
 assert_fail "create_user rejects privileged group 'wheel'" create_user "app-bot" "" "wheel" "false"
 assert_fail "create_user rejects root-equivalent group 'docker'" create_user "app-bot" "" "docker" "false"
