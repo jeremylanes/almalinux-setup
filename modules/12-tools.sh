@@ -47,7 +47,8 @@ _validate_fish_syntax() {
     return 0
 }
 
-# Generate official Docker + Compose V2 Fish completions for ADMIN_USER.
+# Generate official Docker + Compose V2 Fish completions for ADMIN_USER only
+# when not already provided by system/vendor packages.
 # Callable from both 12-tools.sh and 13-containers.sh.
 generate_docker_fish_completions() {
     local admin_user="${1:-${ADMIN_USER:-lane}}"
@@ -60,6 +61,22 @@ generate_docker_fish_completions() {
     if ! id "$admin_user" >/dev/null 2>&1 || [[ ! -d "/home/${admin_user}" ]]; then
         return 0
     fi
+
+    # Avoid generating redundant user completions if system/vendor packages
+    # already provide working Docker + Compose V2 completions.
+    local sys_comp
+    for sys_comp in \
+        /usr/share/fish/completions/docker.fish \
+        /usr/share/fish/vendor_completions.d/docker.fish \
+        /etc/fish/completions/docker.fish; do
+        if [[ -f "$sys_comp" ]]; then
+            if env HOME="/home/${admin_user}" fish --no-config -c "complete -C'docker comp'" 2>/dev/null | grep -q compose; then
+                log_ok "System Fish completion (${sys_comp}) already covers docker & compose; skipping duplicate generation."
+                return 0
+            fi
+        fi
+    done
+
     if [[ "$DRY_RUN" -eq 1 ]]; then
         log_dryrun "Would generate Docker + Compose Fish completions in /home/${admin_user}/.config/fish/completions/docker.fish"
         return 0
@@ -82,8 +99,90 @@ generate_docker_fish_completions() {
     rm -f "$tmp_comp"
 }
 
+# Deploy modular Fish configuration into ~/.config/fish/{conf.d,functions,completions,config.fish}.
+# Preserves any pre-existing custom user config.fish (backs up, never silently overwrites).
+# Exported for unit testing.
+deploy_fish_user_config() {
+    local admin_user="$1"
+    local home_dir="${2:-/home/${admin_user}}"
+
+    local cfg_root="${home_dir}/.config"
+    local fish_dir="${cfg_root}/fish"
+    local conf_d="${fish_dir}/conf.d"
+    local func_dir="${fish_dir}/functions"
+    local comp_dir="${fish_dir}/completions"
+
+    mkdir -p "$cfg_root" "$fish_dir" "$conf_d" "$func_dir" "$comp_dir"
+    chmod 0750 "$cfg_root"
+    chmod 0700 "$fish_dir" "$conf_d" "$func_dir" "$comp_dir"
+    chown "${admin_user}:${admin_user}" "$cfg_root" "$fish_dir" "$conf_d" "$func_dir" "$comp_dir"
+
+    # 1. Modular conf.d snippets (environment/PATH + minimal interactive abbreviations)
+    local tmp_env tmp_int
+    tmp_env="$(mktemp)"
+    tmp_int="$(mktemp)"
+    register_temp_path "$tmp_env"
+    register_temp_path "$tmp_int"
+
+    render_template "${_SCRIPT_ROOT_12}/templates/fish-conf.d-10-env.fish" "$tmp_env" \
+        "ADMIN_USER=${admin_user}"
+    write_file_atomic "$tmp_env" "${conf_d}/10-almalinux-setup-env.fish" 0600 "${admin_user}:${admin_user}" _validate_fish_syntax
+    rm -f "$tmp_env"
+
+    render_template "${_SCRIPT_ROOT_12}/templates/fish-conf.d-20-interactive.fish" "$tmp_int" \
+        "ADMIN_USER=${admin_user}"
+    write_file_atomic "$tmp_int" "${conf_d}/20-almalinux-setup-interactive.fish" 0600 "${admin_user}:${admin_user}" _validate_fish_syntax
+    rm -f "$tmp_int"
+
+    # 2. Minimal config.fish: preserve pre-existing user-authored config.fish safely
+    local user_cfg="${fish_dir}/config.fish"
+    if [[ -f "$user_cfg" ]] && ! grep -q '# Managed by almalinux-setup' "$user_cfg"; then
+        backup_file "$user_cfg"
+        chmod 0600 "$user_cfg"
+        chown "${admin_user}:${admin_user}" "$user_cfg"
+        if ! _validate_fish_syntax "$user_cfg"; then
+            log_error "Pre-existing ${user_cfg} has Fish syntax errors; refusing to switch login shell."
+            return "$EXIT_VALIDATION"
+        fi
+        log_info "Preserved pre-existing custom ${user_cfg} (backed up; managed settings placed in conf.d/)."
+    else
+        local tmp_fish
+        tmp_fish="$(mktemp)"
+        register_temp_path "$tmp_fish"
+        render_template "${_SCRIPT_ROOT_12}/templates/fish-config.fish" "$tmp_fish" \
+            "ADMIN_USER=${admin_user}"
+        write_file_atomic "$tmp_fish" "$user_cfg" 0600 "${admin_user}:${admin_user}" _validate_fish_syntax
+        rm -f "$tmp_fish"
+    fi
+
+    # 3. Verify permissions on Fish directories and managed files
+    local d perm
+    for d in "$fish_dir" "$conf_d" "$func_dir" "$comp_dir"; do
+        perm="$(stat -c '%a' "$d")"
+        if [[ "$perm" != "700" ]]; then
+            log_error "Fish directory permission check failed: ${d} mode=${perm} (expected 700)."
+            return "$EXIT_VALIDATION"
+        fi
+    done
+    local f
+    for f in "${conf_d}/10-almalinux-setup-env.fish" "${conf_d}/20-almalinux-setup-interactive.fish" "$user_cfg"; do
+        [[ -f "$f" ]] || continue
+        perm="$(stat -c '%a' "$f")"
+        if [[ "$perm" != "600" ]]; then
+            log_error "Fish config permission check failed: ${f} mode=${perm} (expected 600)."
+            return "$EXIT_VALIDATION"
+        fi
+        if ! _validate_fish_syntax "$f"; then
+            log_error "Fish syntax verification failed: ${f}"
+            return "$EXIT_VALIDATION"
+        fi
+    done
+}
+
 # Configure Fish as the interactive login shell ONLY for ADMIN_USER (never root
 # or other system accounts; Bash remains the shell for all system scripts).
+# Strict safe ordering: verify binary -> /etc/shells -> deploy & validate config
+# -> verify permissions -> back up old shell -> switch shell (restore on failure).
 _configure_fish_for_admin() {
     if [[ "${ENABLE_FISH_SHELL:-true}" != "true" ]]; then
         log_info "Fish shell setup disabled (ENABLE_FISH_SHELL=false)."
@@ -92,10 +191,11 @@ _configure_fish_for_admin() {
 
     local admin_user="${ADMIN_USER:-lane}"
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        log_dryrun "Would verify fish binary, register in /etc/shells, set login shell for '${admin_user}' only, and deploy /home/${admin_user}/.config/fish/config.fish."
+        log_dryrun "Would verify fish binary, register in /etc/shells, deploy & validate modular /home/${admin_user}/.config/fish/{conf.d,functions,completions,config.fish}, back up previous shell, and set login shell for '${admin_user}' only."
         return 0
     fi
 
+    # Step 1: Verify Fish binary installed
     local fish_bin
     fish_bin="$(command -v fish 2>/dev/null || true)"
     if [[ -z "$fish_bin" || ! -x "$fish_bin" ]]; then
@@ -104,7 +204,7 @@ _configure_fish_for_admin() {
     fi
     log_ok "Verified Fish binary path: ${fish_bin}"
 
-    # Register fish in /etc/shells if not already listed
+    # Step 2: Register and verify Fish in /etc/shells
     if [[ -f /etc/shells ]]; then
         if ! grep -Fxq "$fish_bin" /etc/shells; then
             local tmp_sh
@@ -115,9 +215,14 @@ _configure_fish_for_admin() {
             write_file_atomic "$tmp_sh" /etc/shells 0644 root:root
             rm -f "$tmp_sh"
             log_ok "Added ${fish_bin} to /etc/shells."
-        else
-            log_debug "${fish_bin} already present in /etc/shells."
         fi
+        if ! grep -Fxq "$fish_bin" /etc/shells; then
+            log_error "Failed to verify ${fish_bin} in /etc/shells; refusing to change login shell."
+            return "$EXIT_VALIDATION"
+        fi
+    else
+        log_error "/etc/shells missing; refusing to change login shell."
+        return "$EXIT_PREREQ"
     fi
 
     if ! id "$admin_user" >/dev/null 2>&1; then
@@ -125,46 +230,46 @@ _configure_fish_for_admin() {
         return 0
     fi
 
-    # Set Fish as default login shell ONLY for ADMIN_USER (never root/system accounts)
-    local current_shell
-    current_shell="$(getent passwd "$admin_user" | cut -d: -f7 || true)"
-    if [[ "$current_shell" != "$fish_bin" ]]; then
-        usermod -s "$fish_bin" "$admin_user"
-        if declare -f record_operation >/dev/null 2>&1; then
-            record_operation "user" "partial" "Changed login shell of '${admin_user}' from '${current_shell}' to '${fish_bin}'"
-        fi
-        log_ok "Set default login shell of '${admin_user}' to ${fish_bin}."
-    else
-        log_ok "Login shell of '${admin_user}' already set to ${fish_bin}."
-    fi
-
-    # Deploy minimal, clean Fish configuration under /home/<admin>/.config/fish/
-    local cfg_root="/home/${admin_user}/.config"
-    local fish_dir="${cfg_root}/fish"
-    local comp_dir="${fish_dir}/completions"
-
-    mkdir -p "$cfg_root" "$fish_dir" "$comp_dir"
-    chmod 0750 "$cfg_root"
-    chmod 0700 "$fish_dir" "$comp_dir"
-    chown "${admin_user}:${admin_user}" "$cfg_root" "$fish_dir" "$comp_dir"
-
-    local tmp_fish
-    tmp_fish="$(mktemp)"
-    register_temp_path "$tmp_fish"
-    render_template "${_SCRIPT_ROOT_12}/templates/fish-config.fish" "$tmp_fish" \
-        "ADMIN_USER=${admin_user}"
-
-    write_file_atomic "$tmp_fish" "${fish_dir}/config.fish" 0600 "${admin_user}:${admin_user}" _validate_fish_syntax
-    rm -f "$tmp_fish"
-
+    # Steps 3-6: Deploy modular Fish config, validate syntax (fish -n), verify permissions
+    deploy_fish_user_config "$admin_user" "/home/${admin_user}" || return "$EXIT_VALIDATION"
     generate_docker_fish_completions "$admin_user"
 
+    local fish_dir="/home/${admin_user}/.config/fish"
     if command -v restorecon >/dev/null 2>&1; then
         restorecon -RF "$fish_dir" >/dev/null 2>&1 || true
     fi
 
+    # Step 7 & 8: Save previous login shell and switch ONLY after all checks pass
+    local current_shell
+    current_shell="$(getent passwd "$admin_user" | cut -d: -f7 || true)"
+    if [[ "$current_shell" != "$fish_bin" ]]; then
+        record_shell_backup "$admin_user" "$current_shell"
+        if ! usermod -s "$fish_bin" "$admin_user"; then
+            log_error "usermod failed while setting login shell of '${admin_user}' to ${fish_bin}."
+            if [[ -n "$current_shell" && -x "$current_shell" ]] && grep -Fxq "$current_shell" /etc/shells; then
+                usermod -s "$current_shell" "$admin_user" >/dev/null 2>&1 || true
+            fi
+            return 1
+        fi
+        # Smoke-test Fish startup for ADMIN_USER; restore previous shell if broken
+        if ! su -s "$fish_bin" "$admin_user" -c "true" >/dev/null 2>&1; then
+            log_error "Fish login smoke test failed for '${admin_user}'; restoring previous shell '${current_shell}'."
+            if [[ -n "$current_shell" && -x "$current_shell" ]] && grep -Fxq "$current_shell" /etc/shells; then
+                usermod -s "$current_shell" "$admin_user" >/dev/null 2>&1 || true
+            fi
+            return "$EXIT_VALIDATION"
+        fi
+        if declare -f record_operation >/dev/null 2>&1; then
+            record_operation "user" "partial" "Changed login shell of '${admin_user}' from '${current_shell}' to '${fish_bin}' (reversible via shell-backup.tsv)"
+        fi
+        log_ok "Set default login shell of '${admin_user}' to ${fish_bin} (previous shell '${current_shell}' backed up)."
+    else
+        log_ok "Login shell of '${admin_user}' already set to ${fish_bin}."
+    fi
+
     # Audit Fish completions (supports both Fish 3.x file-based and Fish 4.x embedded completions)
-    local comp_paths=(/usr/share/fish/completions /usr/share/fish/vendor_completions.d "$comp_dir")
+    local comp_dir="${fish_dir}/completions"
+    local comp_paths=(/usr/share/fish/completions /usr/share/fish/vendor_completions.d /etc/fish/completions "$comp_dir")
     local tool found_comp p probe
     for tool in git systemctl journalctl dnf firewall-cmd docker; do
         found_comp=0

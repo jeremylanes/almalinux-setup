@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 # =============================================================================
 # tests/test-almalinux10-vm.sh: Reproducible live test runner for a fresh
-#                               AlmaLinux 10 VM / VPS (8-scenario matrix)
+#                               AlmaLinux 10 VM / VPS (12-scenario matrix)
 # =============================================================================
 # Run ONLY on a disposable AlmaLinux 10 test VM (NEVER on a workstation!).
 #
@@ -106,12 +106,14 @@ verify_live_services_and_network() {
     done
     log_ok "All expected CLI tools, Git, and Fish present."
 
-    # Scenario 10: Fish shell for lane, PATH deduplication, completions, sudo & Bash compat
+    # Scenario 9: Fish shell for lane, modular conf.d, PATH deduplication, completions, sudo & Bash compat
     local fish_bin
     fish_bin="$(command -v fish)"
     grep -Fxq "$fish_bin" /etc/shells || { log_error "Fish not listed in /etc/shells"; return 1; }
     [[ "$(getent passwd lane | cut -d: -f7)" == "$fish_bin" ]] || { log_error "lane login shell is not ${fish_bin}"; return 1; }
-    fish -n /home/lane/.config/fish/config.fish || { log_error "lane config.fish syntax error"; return 1; }
+    fish -n /home/lane/.config/fish/conf.d/10-almalinux-setup-env.fish || { log_error "10-almalinux-setup-env.fish syntax error"; return 1; }
+    fish -n /home/lane/.config/fish/conf.d/20-almalinux-setup-interactive.fish || { log_error "20-almalinux-setup-interactive.fish syntax error"; return 1; }
+    [[ ! -f /home/lane/.config/fish/config.fish ]] || fish -n /home/lane/.config/fish/config.fish || { log_error "lane config.fish syntax error"; return 1; }
     local dup_paths
     dup_paths="$(su - lane -c "printf '%s\n' \$PATH | sort | uniq -d | wc -l")"
     [[ "${dup_paths// /}" == "0" ]] || { log_error "Duplicate PATH entries in lane Fish session"; return 1; }
@@ -119,28 +121,38 @@ verify_live_services_and_network() {
     su - lane -c "complete -C'systemctl res' | grep -q restart" || { log_error "Fish systemctl completion failed"; return 1; }
     [[ -f /home/lane/.config/fish/completions/docker.fish ]] && fish -n /home/lane/.config/fish/completions/docker.fish
     su - lane -c "sudo -n true" >/dev/null 2>&1 || log_warn "sudo requires password for lane (expected if ADMIN_SUDO_NOPASSWD=false)"
-    log_ok "Fish shell, PATH deduplication, completions, and Bash compatibility verified for lane."
+    log_ok "Fish shell, modular conf.d, PATH deduplication, completions, and Bash compatibility verified for lane."
 
-    # Docker socket permissions
+    # Scenario 11: Docker default firewall backend, socket permissions, and published ports audit
+    if grep -Eq '"firewall-backend"[[:space:]]*:[[:space:]]*"nftables"|"ip6?tables"[[:space:]]*:[[:space:]]*false' /etc/docker/daemon.json; then
+        log_error "Docker daemon.json alters default firewall backend or disables iptables!"
+        return 1
+    fi
     local sock_mode sock_owner
     sock_mode="$(stat -c '%a' /var/run/docker.sock)"
     sock_owner="$(stat -c '%U:%G' /var/run/docker.sock)"
     [[ "$sock_mode" == "660" && "$sock_owner" == "root:docker" ]] || { log_error "Bad docker.sock perms: ${sock_mode} ${sock_owner}"; return 1; }
-    log_ok "Docker socket permissions verified (660 root:docker)."
+    local bad_pub
+    bad_pub="$(docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep -E '(0\.0\.0\.0|\[::\]|::):([0-9]+)->' | grep -Ev ':(80|443)->' || true)"
+    if [[ -n "$bad_pub" ]]; then
+        log_warn "Non-80/443 wildcard Docker port binding detected: ${bad_pub}"
+    fi
+    log_ok "Docker default firewall backend, socket permissions (660 root:docker), and published ports verified."
 
     # Full live validation report
     "${SCRIPT_DIR}/setup.sh" --report
 }
 
 if [[ "$POST_REBOOT" -eq 1 ]]; then
-    log_section "Scenario 7, 8, 9 & 10: Post-Reboot Persistence, Fish & External Checks"
+    log_section "Scenarios 7, 8, 9, 10, 11 & 12: Post-Reboot Persistence, Fish, Docker & External Checks"
     verify_live_services_and_network
-    log_ok "Post-reboot validation PASSED."
-    log_warn "Final manual checks from an EXTERNAL machine (Scenario 9 & 10):"
+    log_ok "Post-reboot validation PASSED (Scenarios 7, 9, 11, 12)."
+    log_warn "VALIDATION SSH EXTERNE REQUISE — Final manual checks from an EXTERNAL machine (Scenarios 8, 10 & 11):"
     log_warn "  1. ssh -v lane@<vm-ip>                         (must succeed with pubkey, open Fish shell, check PQ KEX)"
     log_warn "  2. ssh -o PubkeyAuthentication=no lane@<vm-ip> (must be rejected)"
     log_warn "  3. ssh root@<vm-ip>                            (must be rejected)"
-    log_warn "  4. nmap -Pn -sT -p 1-65535 <vm-ip>             (only allowed ports open)"
+    log_warn "  4. nmap -Pn -sT -p 1-65535 <vm-ip>             (confirm ONLY allowed ports are reachable)"
+    log_warn "  5. Test a container bound to 127.0.0.1:8080 and confirm port 8080 is unreachable externally"
     exit 0
 fi
 

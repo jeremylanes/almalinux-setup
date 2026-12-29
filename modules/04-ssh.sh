@@ -170,6 +170,27 @@ _ensure_ssh_port_reachable() {
     fi
 }
 
+# Verify relevant PAM configuration for OpenSSH when UsePAM yes is enabled.
+verify_sshd_pam_config() {
+    local pam_file="${1:-/etc/pam.d/sshd}"
+    if [[ ! -r "$pam_file" ]]; then
+        log_error "PAM configuration missing or unreadable: ${pam_file} (required when UsePAM yes is active)."
+        return 1
+    fi
+    if ! grep -Eq '^[[:space:]]*account[[:space:]]+' "$pam_file"; then
+        log_error "PAM configuration ${pam_file} lacks required 'account' stack entries."
+        return 1
+    fi
+    if ! grep -Eq '^[[:space:]]*session[[:space:]]+' "$pam_file"; then
+        log_error "PAM configuration ${pam_file} lacks required 'session' stack entries."
+        return 1
+    fi
+    if ! grep -Eq 'pam_nologin\.so' "$pam_file"; then
+        log_warn "PAM configuration ${pam_file} does not reference pam_nologin.so (review RHEL/AlmaLinux authselect profile)."
+    fi
+    return 0
+}
+
 # Verify all mandatory effective directives reported by sshd -T.
 verify_sshd_effective_config() {
     local eff="$1"
@@ -186,6 +207,7 @@ verify_sshd_effective_config() {
         "permitemptypasswords no"
         "pubkeyauthentication yes"
         "authenticationmethods publickey"
+        "usepam yes"
         "x11forwarding no"
         "permituserenvironment no"
         "maxauthtries ${expected_max_tries}"
@@ -297,6 +319,14 @@ module_04_ssh() {
     fi
     log_ok "sshd -t syntax validation passed."
 
+    # Verify PAM stack for UsePAM yes (RHEL/AlmaLinux 10)
+    if ! verify_sshd_pam_config /etc/pam.d/sshd; then
+        log_error "PAM verification failed for /etc/pam.d/sshd. Rolling back ${dropin}."
+        rollback_file "$dropin" || true
+        return "$EXIT_VALIDATION"
+    fi
+    log_ok "Verified /etc/pam.d/sshd stack (UsePAM yes)."
+
     # Verify all effective runtime directives via sshd -T
     local eff
     eff="$(sshd -T 2>/dev/null)"
@@ -328,10 +358,10 @@ module_04_ssh() {
             chmod 0640 "$ext_marker"
             log_ok "Independent external SSH validation confirmed by operator."
         else
-            log_warn "External SSH login check remains PENDING (not marked OK). If external login fails, run: sudo ./setup.sh --rollback"
+            log_warn "VALIDATION SSH EXTERNE REQUISE: external SSH check NOT confirmed. Keep this session open or run: sudo ./setup.sh --rollback"
         fi
     else
-        log_warn "Non-interactive mode: external SSH login check cannot run automatically and remains PENDING."
+        log_warn "VALIDATION SSH EXTERNE REQUISE: non-interactive mode cannot verify a new SSH login from an external host automatically."
     fi
 }
 

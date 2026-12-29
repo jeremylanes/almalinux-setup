@@ -149,7 +149,7 @@ module_15_validation() {
         if [[ -f /var/log/security/ssh-external-verified ]]; then
             _report_line OK "External SSH login check" "confirmed by operator"
         else
-            _report_line WARN "External SSH login check" "PENDING - requires independent manual test from external host"
+            _report_line WARN "External SSH login check" "VALIDATION SSH EXTERNE REQUISE - independent login test not yet confirmed"
         fi
     else
         _report_line SKIP "Root login disabled" "requires root and sshd"
@@ -276,13 +276,21 @@ module_15_validation() {
                 local admin_sh
                 admin_sh="$(getent passwd "$admin_user" 2>/dev/null | cut -d: -f7 || true)"
                 if [[ "$admin_sh" == "$fish_bin" ]]; then
-                    local fish_cfg="/home/${admin_user}/.config/fish/config.fish"
-                    if [[ "${EUID:-$(id -u)}" -eq 0 && -f "$fish_cfg" ]] && fish -n "$fish_cfg" >/dev/null 2>&1; then
-                        _report_line OK "Fish shell (${admin_user})" "${fish_bin}, config.fish valid"
-                    elif [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-                        _report_line OK "Fish shell (${admin_user})" "${fish_bin}"
+                    local fish_dir="/home/${admin_user}/.config/fish"
+                    local fish_cfg="${fish_dir}/config.fish"
+                    local fish_env="${fish_dir}/conf.d/10-almalinux-setup-env.fish"
+                    local fish_int="${fish_dir}/conf.d/20-almalinux-setup-interactive.fish"
+                    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+                        if [[ -f "$fish_env" && -f "$fish_int" ]] \
+                            && fish -n "$fish_env" >/dev/null 2>&1 \
+                            && fish -n "$fish_int" >/dev/null 2>&1 \
+                            && { [[ ! -f "$fish_cfg" ]] || fish -n "$fish_cfg" >/dev/null 2>&1; }; then
+                            _report_line OK "Fish shell (${admin_user})" "${fish_bin}, conf.d + config.fish valid"
+                        else
+                            _report_line FAIL "Fish shell (${admin_user})" "missing or invalid Fish files under ${fish_dir}"
+                        fi
                     else
-                        _report_line FAIL "Fish shell (${admin_user})" "config.fish missing or syntax error"
+                        _report_line OK "Fish shell (${admin_user})" "${fish_bin}"
                     fi
                 else
                     _report_line FAIL "Fish shell (${admin_user})" "login shell is '${admin_sh}', expected '${fish_bin}'"
@@ -334,6 +342,24 @@ module_15_validation() {
         _report_line FAIL "Admin not in docker group" "${admin_user} has root-equivalent docker group access"
     else
         _report_line OK "Admin not in docker group"
+    fi
+
+    if [[ -f "${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}" ]]; then
+        if grep -Eq '"firewall-backend"[[:space:]]*:[[:space:]]*"nftables"|"ip6?tables"[[:space:]]*:[[:space:]]*false' "${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"; then
+            _report_line FAIL "Docker firewall backend" "experimental nftables or disabled iptables detected in daemon.json"
+        else
+            _report_line OK "Docker firewall backend" "default production backend preserved"
+        fi
+    fi
+
+    if command -v docker >/dev/null 2>&1 && is_service_active docker; then
+        local pub_warn
+        pub_warn="$(docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep -E '(0\.0\.0\.0|\[::\]|::):([0-9]+)->' | grep -Ev ':(80|443)->' || true)"
+        if [[ -n "$pub_warn" ]]; then
+            _report_line WARN "Docker published ports" "non-80/443 wildcard binding detected; review 'docker ps'"
+        else
+            _report_line OK "Docker published ports" "no unauthorized wildcard container bindings"
+        fi
     fi
 
     printf '\nSummary: passed=%d warnings=%d failed=%d\n' "$_VAL_PASSES" "$_VAL_WARNS" "$_VAL_FAILS"

@@ -29,9 +29,65 @@ init_backup_session() {
     chmod 0700 "$session_dir" "${session_dir}/files"
     : >"${session_dir}/manifest.tsv"
     : >"${session_dir}/operations.tsv"
-    chmod 0600 "${session_dir}/manifest.tsv" "${session_dir}/operations.tsv"
+    : >"${session_dir}/shell-backup.tsv"
+    chmod 0600 "${session_dir}/manifest.tsv" "${session_dir}/operations.tsv" "${session_dir}/shell-backup.tsv"
     BACKUP_SESSION_DIR="$session_dir"
     log_debug "Initialized backup session: ${BACKUP_SESSION_DIR}"
+}
+
+# Record a user's original login shell once per session so rollback can safely
+# restore it without modifying or deleting the user account itself.
+record_shell_backup() {
+    local user="$1"
+    local old_shell="$2"
+
+    if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+        log_dryrun "Would record previous login shell for '${user}': ${old_shell}"
+        return 0
+    fi
+    if [[ -z "${BACKUP_SESSION_DIR:-}" ]]; then
+        init_backup_session
+    fi
+    local shell_file="${BACKUP_SESSION_DIR}/shell-backup.tsv"
+    touch "$shell_file"
+    chmod 0600 "$shell_file"
+    if awk -F'\t' -v u="$user" '$1 == u { found = 1; exit } END { exit !found }' "$shell_file"; then
+        return 0
+    fi
+    printf '%s\t%s\n' "$user" "$old_shell" >>"$shell_file"
+    log_debug "Recorded previous login shell for '${user}': ${old_shell}"
+}
+
+# Safely restore login shells recorded in shell-backup.tsv.
+# Validates that each original shell is still executable and listed in /etc/shells.
+rollback_login_shells() {
+    local session_dir="${1:-${BACKUP_SESSION_DIR:-}}"
+    local shell_file="${session_dir}/shell-backup.tsv"
+    if [[ ! -s "$shell_file" ]]; then
+        return 0
+    fi
+
+    local user old_shell cur_shell
+    while IFS=$'\t' read -r user old_shell; do
+        [[ -z "$user" || -z "$old_shell" ]] && continue
+        if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+            log_warn "Skipping login shell restore for '${user}' (requires root privileges)."
+            continue
+        fi
+        if ! id "$user" >/dev/null 2>&1; then
+            log_warn "Skipping login shell restore: user '${user}' no longer exists."
+            continue
+        fi
+        if [[ ! -x "$old_shell" ]] || { [[ -f /etc/shells ]] && ! grep -Fxq "$old_shell" /etc/shells; }; then
+            log_warn "Refusing to restore invalid/unlisted shell '${old_shell}' for '${user}'."
+            continue
+        fi
+        cur_shell="$(getent passwd "$user" | cut -d: -f7 || true)"
+        if [[ "$cur_shell" != "$old_shell" ]]; then
+            usermod -s "$old_shell" "$user"
+            log_ok "Restored login shell of '${user}' to '${old_shell}' (was '${cur_shell}')."
+        fi
+    done <"$shell_file"
 }
 
 # Record a system operation in the session ledger with explicit reversibility.
@@ -154,13 +210,15 @@ rollback_file() {
     fi
 }
 
-# Print and persist a transparent rollback report separating fully restored,
-# partially restored, non-reversible operations, and required human actions.
+# Print and persist a transparent rollback report separating restored files/
+# permissions/owners/SELinux contexts, restored login shells, service/firewall
+# reloads, non-reversible operations, and required human verifications.
 _emit_rollback_report() {
     local session_dir="$1"
     local restored_list="$2"
-    local partial_list="$3"
-    local human_list="$4"
+    local shells_list="$3"
+    local partial_list="$4"
+    local human_list="$5"
 
     local ops_file="${session_dir}/operations.tsv"
     local nonrev_lines=""
@@ -177,13 +235,19 @@ _emit_rollback_report() {
         printf 'Session       : %s\n' "$session_dir"
         printf 'Generated UTC : %s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
         printf '================================================================================\n\n'
-        printf '1. Restored Operations (Files, Permissions, Ownership, SELinux Contexts)\n'
+        printf '1. Restored Files (Content, Permissions, Ownership, SELinux Contexts)\n'
         if [[ -n "$restored_list" ]]; then
             printf '%s\n' "$restored_list"
         else
             printf '  - None recorded in manifest.\n'
         fi
-        printf '\n2. Partially Restored Operations (Service Reloads & Runtime State)\n'
+        printf '\n2. Restored User Login Shells\n'
+        if [[ -n "$shells_list" ]]; then
+            printf '%s\n' "$shells_list"
+        else
+            printf '  - None.\n'
+        fi
+        printf '\n3. Restored Services & Firewall Runtime State (Partial)\n'
         if [[ -n "$partial_list" ]]; then
             printf '%s\n' "$partial_list"
         fi
@@ -193,14 +257,14 @@ _emit_rollback_report() {
         if [[ -z "$partial_list" && -z "$partial_ops" ]]; then
             printf '  - None.\n'
         fi
-        printf '\n3. Non-Reversible Operations (Intentionally NOT Auto-Undone)\n'
-        printf '   Note: Packages are never auto-uninstalled to avoid breaking dependencies.\n'
+        printf '\n4. Non-Reversible Operations (Intentionally NOT Auto-Undone)\n'
+        printf '   Note: Packages are never auto-uninstalled and users/groups are never auto-deleted.\n'
         if [[ -n "$nonrev_lines" ]]; then
             printf '%s\n' "$nonrev_lines"
         else
             printf '  - None recorded in operation ledger.\n'
         fi
-        printf '\n4. Human Verification / Intervention Required\n'
+        printf '\n5. Human Verification / Intervention Required\n'
         if [[ -n "$human_list" ]]; then
             printf '%s\n' "$human_list"
         else
@@ -230,17 +294,17 @@ rollback_session() {
 
     local errors=0
     local touched_ssh=0 touched_fw=0 touched_f2b=0 touched_rsyslog=0 touched_sysctl=0 touched_audit=0
-    local restored_list="" partial_list="" human_list=""
-    local i orig_path existed
+    local restored_list="" shells_list="" partial_list="" human_list=""
+    local i orig_path rel_path mode owner group existed
     for (( i=${#lines[@]}-1; i>=0; i-- )); do
-        IFS=$'\t' read -r orig_path _ _ _ _ existed <<<"${lines[$i]}"
+        IFS=$'\t' read -r orig_path rel_path mode owner group existed <<<"${lines[$i]}"
         if ! rollback_file "$orig_path" "$session_dir"; then
             errors=1
         else
             if [[ "$existed" == "1" ]]; then
-                restored_list+="  - Restored file: ${orig_path}"$'\n'
+                restored_list+="  - Restored file: ${orig_path} (mode=${mode}, owner=${owner}:${group}, SELinux restorecon attempted)"$'\n'
             else
-                restored_list+="  - Removed created file: ${orig_path}"$'\n'
+                restored_list+="  - Removed newly created file: ${orig_path}"$'\n'
             fi
             case "$orig_path" in
                 /etc/ssh/*) touched_ssh=1 ;;
@@ -252,6 +316,19 @@ rollback_session() {
             esac
         fi
     done
+
+    # Restore recorded login shells if safe
+    if [[ -s "${session_dir}/shell-backup.tsv" ]]; then
+        if rollback_login_shells "$session_dir"; then
+            local su_user su_old
+            while IFS=$'\t' read -r su_user su_old; do
+                [[ -z "$su_user" ]] && continue
+                shells_list+="  - Login shell rollback evaluated for '${su_user}' -> '${su_old}'"$'\n'
+            done <"${session_dir}/shell-backup.tsv"
+        else
+            human_list+="  - Verify login shell(s) recorded in ${session_dir}/shell-backup.tsv"$'\n'
+        fi
+    fi
 
     # Safely reload affected critical daemons on a live root host
     if [[ "${EUID:-$(id -u)}" -eq 0 && "$errors" -eq 0 ]]; then
@@ -292,7 +369,7 @@ rollback_session() {
     fi
 
     human_list+="  - Review installed RPM packages, created users/groups, SELinux fcontext rules, and live network connections if a full reset is needed."$'\n'
-    _emit_rollback_report "$session_dir" "${restored_list%$'\n'}" "${partial_list%$'\n'}" "${human_list%$'\n'}"
+    _emit_rollback_report "$session_dir" "${restored_list%$'\n'}" "${shells_list%$'\n'}" "${partial_list%$'\n'}" "${human_list%$'\n'}"
 
     [[ "$errors" -eq 0 ]]
 }

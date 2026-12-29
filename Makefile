@@ -21,8 +21,10 @@ lint: ## Run bash syntax checks (and shellcheck if installed)
 	fi
 	@bash -n templates/profile-aliases.sh
 	@if command -v fish >/dev/null 2>&1; then \
-		echo "Running fish -n syntax check on templates/fish-config.fish..."; \
-		fish -n templates/fish-config.fish; \
+		echo "Running fish -n syntax check on templates/fish-*.fish..."; \
+		for f in templates/fish-*.fish; do \
+			fish -n "$$f" || exit 1; \
+		done; \
 	fi
 	@echo "Lint checks passed."
 
@@ -32,7 +34,7 @@ test: ## Run automated configuration, idempotency, security, and Fish tests
 	@bash tests/test-security.sh
 	@bash tests/test-fish.sh
 
-test-vm: ## Show command to run live 8-scenario test suite on AlmaLinux 10 VM
+test-vm: ## Show command to run live 12-scenario test suite on AlmaLinux 10 VM
 	@echo "Run on a fresh AlmaLinux 10 test VM:"
 	@echo "  sudo ./tests/test-almalinux10-vm.sh --ssh-pubkey-file /path/to/lane.pub --server-name stark"
 	@echo "  sudo reboot"

@@ -108,6 +108,8 @@ for a in "$@"; do
         --list-protocols) action="list-protocols" ;;
         --list-icmp-blocks) action="list-icmp-blocks" ;;
         --list-rich-rules) action="list-rich-rules" ;;
+        --list-sources) action="list-sources" ;;
+        --zone=*) zname="${a#*=}" ;;
         --get-active-zones) action="get-active-zones" ;;
         --get-policies) action="get-policies" ;;
         --get-all-rules) action="direct-rules" ;;
@@ -144,8 +146,13 @@ case "$action" in
             printf 'rule family="ipv4" source address="198.51.100.2/32" accept\n'
         fi
         ;;
+    list-sources)
+        if [[ "${zname:-}" == "trusted" ]]; then
+            printf '198.51.100.0/24\n'
+        fi
+        ;;
     get-active-zones)
-        printf 'public\n  interfaces: eth0\ndocker\n  interfaces: docker0\n'
+        printf 'public\n  interfaces: eth0\ntrusted\n  sources: 198.51.100.0/24\ndocker\n  interfaces: docker0\n'
         ;;
     get-policies)
         printf 'allow-host-ipv6 docker-forwarding\n'
@@ -180,8 +187,17 @@ assert_fail "stale runtime-only port '9999/tcp' eliminated by reload" grep -Fxq 
 assert_ok "allowed service 'ssh' preserved" grep -Fxq "ssh" "${FW_STATE}/rt_services"
 assert_ok "allowed service 'https' added" grep -Fxq "https" "${FW_STATE}/rt_services"
 assert_ok "allowed SSH port '2222/tcp' added" grep -Fxq "2222/tcp" "${FW_STATE}/rt_ports"
-assert_ok "firewall_audit_extended_state audits active zones, rich rules, policies" firewall_audit_extended_state "public"
+assert_ok "firewall_audit_extended_state audits active zones, sources, rich rules, policies" firewall_audit_extended_state "public"
 assert_ok "firewall audit recorded permanent rich-rule limitation" grep -Fq "Permanent rich-rule not auto-pruned" <<<"${_FW_LIMITATIONS_LOG[*]}"
+assert_ok "firewall audit recorded source-based zone precedence limitation" grep -Fq "Source bindings in zone 'trusted'" <<<"${_FW_LIMITATIONS_LOG[*]}"
+
+# Test primary network interface detection via mocked ip command
+cat >"${TMP_DIR}/bin/ip" <<'MOCKIP'
+#!/usr/bin/env bash
+printf 'default via 198.51.100.1 dev ens3 proto static\n'
+MOCKIP
+chmod +x "${TMP_DIR}/bin/ip"
+assert_eq "detect_primary_network_interface extracts primary dev" "ens3" "$(detect_primary_network_interface)"
 
 export PATH="${ORIG_PATH}"
 
@@ -228,6 +244,7 @@ kbdinteractiveauthentication no
 permitemptypasswords no
 pubkeyauthentication yes
 authenticationmethods publickey
+usepam yes
 x11forwarding no
 permituserenvironment no
 maxauthtries 3
@@ -238,6 +255,22 @@ EOF
 assert_ok "verify_sshd_effective_config accepts complete hardened sshd -T" verify_sshd_effective_config "$GOOD_SSHD_T" 22 3 30 "ssh-users"
 BAD_SSHD_T="${GOOD_SSHD_T/authenticationmethods publickey/authenticationmethods any}"
 assert_fail "verify_sshd_effective_config rejects authenticationmethods any" verify_sshd_effective_config "$BAD_SSHD_T" 22 3 30 "ssh-users"
+BAD_PAM_T="${GOOD_SSHD_T/usepam yes/usepam no}"
+assert_fail "verify_sshd_effective_config rejects usepam no" verify_sshd_effective_config "$BAD_PAM_T" 22 3 30 "ssh-users"
+
+# Test PAM /etc/pam.d/sshd verification
+GOOD_PAM="${TMP_DIR}/pam-sshd-good"
+cat >"$GOOD_PAM" <<'EOF'
+auth       substack     password-auth
+account    required     pam_nologin.so
+account    include      password-auth
+session    include      password-auth
+EOF
+BAD_PAM="${TMP_DIR}/pam-sshd-bad"
+printf 'auth required pam_deny.so\n' >"$BAD_PAM"
+assert_ok "verify_sshd_pam_config accepts valid PAM stack" verify_sshd_pam_config "$GOOD_PAM"
+assert_fail "verify_sshd_pam_config rejects stack missing account/session" verify_sshd_pam_config "$BAD_PAM"
+assert_fail "verify_sshd_pam_config rejects missing PAM file" verify_sshd_pam_config "${TMP_DIR}/nonexistent-pam"
 
 printf '\n=== 4. Automatic Rollback on Simulated Module Failure ===\n'
 RB_TARGET="${TMP_DIR}/rb-existing.conf"
@@ -259,6 +292,7 @@ assert_fail "simulated module failure exits non-zero and triggers ERR-trap rollb
     f1=\$(mktemp); printf 'CORRUPTED\n' >\"\$f1\"
     write_file_atomic \"\$f1\" '${RB_TARGET}' 0644 root:root
     write_file_atomic \"\$f1\" '${RB_NEW}' 0644 root:root
+    record_shell_backup 'lane' '/bin/bash'
     record_operation 'package' 'non-reversible' 'Installed RPM packages: sample-pkg'
     rm -f \"\$f1\"
     simulated_failing_module() { return 5; }
@@ -269,6 +303,7 @@ assert_fail "ERR-trap rollback deleted newly created file" test -e "$RB_NEW"
 RB_REPORT="$(find "${TMP_DIR}/rb-backups" -name 'rollback-report.txt' | head -n 1)"
 assert_ok "rollback generated structured rollback-report.txt" test -s "$RB_REPORT"
 assert_ok "rollback report lists non-reversible package operation" grep -Fq "Installed RPM packages: sample-pkg" "$RB_REPORT"
+assert_ok "rollback report evaluates login shell backup" grep -Fq "lane" "$RB_REPORT"
 
 printf '\n=== 5. Conditional Auditd Watch Path Filtering ===\n'
 # shellcheck source=../modules/09-audit.sh
@@ -298,15 +333,22 @@ assert_fail "reject malformed SHA-256 digest" validate_herdr_release_metadata "h
 assert_ok "verify_binary_sha256 passes on matching payload" verify_binary_sha256 "$GOOD_BIN" "$GOOD_SHA"
 assert_fail "verify_binary_sha256 rejects tampered payload" verify_binary_sha256 "$GOOD_BIN" "$BAD_SHA"
 
-printf '\n=== 7. Docker TCP Exposure Check ===\n'
+printf '\n=== 7. Docker TCP Exposure & Default Firewall Backend Checks ===\n'
 # shellcheck source=../modules/13-containers.sh
 source "${SCRIPT_DIR}/modules/13-containers.sh"
 SAFE_DJ="${TMP_DIR}/safe-daemon.json"
 BAD_DJ="${TMP_DIR}/bad-daemon.json"
+NFT_DJ="${TMP_DIR}/nft-daemon.json"
+NOIPT_DJ="${TMP_DIR}/noipt-daemon.json"
 printf '{"icc": false, "no-new-privileges": true}\n' >"$SAFE_DJ"
 printf '{"hosts": ["tcp://0.0.0.0:2375"]}\n' >"$BAD_DJ"
+printf '{"firewall-backend": "nftables"}\n' >"$NFT_DJ"
+printf '{"iptables": false}\n' >"$NOIPT_DJ"
 assert_ok "accept hardened daemon.json without TCP listener" verify_docker_no_tcp_exposure "$SAFE_DJ"
 assert_fail "reject daemon.json exposing TCP 2375" verify_docker_no_tcp_exposure "$BAD_DJ"
+assert_ok "verify_docker_firewall_config accepts default production backend" verify_docker_firewall_config "$SAFE_DJ"
+assert_fail "verify_docker_firewall_config rejects experimental firewall-backend: nftables" verify_docker_firewall_config "$NFT_DJ"
+assert_fail "verify_docker_firewall_config rejects iptables: false" verify_docker_firewall_config "$NOIPT_DJ"
 
 FAKE_SOCK="${TMP_DIR}/fake-docker.sock"
 touch "$FAKE_SOCK"

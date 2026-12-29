@@ -9,12 +9,28 @@ _FW_KEPT_LOG=()
 _FW_REMOVED_LOG=()
 _FW_CONTROLLED_LOG=()
 _FW_LIMITATIONS_LOG=()
+_FW_PRIMARY_IFACE=""
+_FW_PRIMARY_IFACE_ZONE=""
 
 _fw_reset_report_buffers() {
     _FW_KEPT_LOG=()
     _FW_REMOVED_LOG=()
     _FW_CONTROLLED_LOG=()
     _FW_LIMITATIONS_LOG=()
+    _FW_PRIMARY_IFACE=""
+    _FW_PRIMARY_IFACE_ZONE=""
+}
+
+# Detect the primary outbound network interface from IPv4 (or IPv6) default route.
+detect_primary_network_interface() {
+    local iface=""
+    if command -v ip >/dev/null 2>&1; then
+        iface="$(ip -4 route show default 2>/dev/null | awk '/default/ { for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit } }')"
+        if [[ -z "$iface" ]]; then
+            iface="$(ip -6 route show default 2>/dev/null | awk '/default/ { for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit } }')"
+        fi
+    fi
+    printf '%s' "$iface"
 }
 
 # Check whether an item exists in a bash array.
@@ -115,7 +131,7 @@ firewall_restore_backup() {
 firewall_audit_extended_state() {
     local default_zone="$1"
 
-    # 1. Active zones & interface bindings
+    # 1. Active zones, interface bindings, and source bindings (sources take precedence over interfaces in firewalld)
     local active_zones_raw
     active_zones_raw="$(firewall-cmd --get-active-zones 2>/dev/null || true)"
     if [[ -n "$active_zones_raw" ]]; then
@@ -130,10 +146,34 @@ firewall_audit_extended_state() {
                     _FW_CONTROLLED_LOG+=("non-default active-zone (review required): ${current_z}")
                     _FW_LIMITATIONS_LOG+=("Zone '${current_z}' has bound interfaces/sources outside default zone '${default_zone}'; reconcile manually if unused.")
                 fi
+
+                # Audit zone sources explicitly (runtime and permanent)
+                local z_sources_rt z_sources_perm
+                z_sources_rt="$(firewall-cmd --zone="$current_z" --list-sources 2>/dev/null || true)"
+                z_sources_perm="$(firewall-cmd --permanent --zone="$current_z" --list-sources 2>/dev/null || true)"
+                if [[ -n "$z_sources_rt" || -n "$z_sources_perm" ]]; then
+                    if [[ "$current_z" != "$default_zone" && "$current_z" != "docker" ]]; then
+                        log_warn "Zone '${current_z}' has source bindings (runtime='${z_sources_rt:-none}', permanent='${z_sources_perm:-none}'); source rules override interface zone bindings."
+                        _FW_LIMITATIONS_LOG+=("Source bindings in zone '${current_z}' (runtime='${z_sources_rt:-none}', permanent='${z_sources_perm:-none}') override interface zone '${default_zone}'.")
+                    else
+                        _FW_CONTROLLED_LOG+=("zone '${current_z}' sources: runtime='${z_sources_rt:-none}' permanent='${z_sources_perm:-none}'")
+                    fi
+                fi
             elif [[ -n "$current_z" && "$zline" =~ interfaces:|sources: ]]; then
                 _FW_CONTROLLED_LOG+=("zone '${current_z}' binding: ${zline#"${zline%%[![:space:]]*}"}")
             fi
         done <<<"$active_zones_raw"
+    fi
+
+    # Verify primary network interface zone alignment
+    if [[ -n "${_FW_PRIMARY_IFACE:-}" ]]; then
+        if [[ -n "${_FW_PRIMARY_IFACE_ZONE:-}" && "${_FW_PRIMARY_IFACE_ZONE}" != "$default_zone" ]]; then
+            log_warn "Primary interface '${_FW_PRIMARY_IFACE}' is bound to zone '${_FW_PRIMARY_IFACE_ZONE}' (not '${default_zone}'). Review manually before moving interfaces."
+            _FW_CONTROLLED_LOG+=("primary interface '${_FW_PRIMARY_IFACE}' bound to non-default zone '${_FW_PRIMARY_IFACE_ZONE}'")
+            _FW_LIMITATIONS_LOG+=("Primary interface '${_FW_PRIMARY_IFACE}' is in zone '${_FW_PRIMARY_IFACE_ZONE}', not '${default_zone}'; rules in '${default_zone}' do not filter it until rebound.")
+        else
+            _FW_KEPT_LOG+=("primary interface '${_FW_PRIMARY_IFACE}' -> zone '${default_zone}'")
+        fi
     fi
 
     # 2. Rich rules (permanent and runtime) on default zone
@@ -414,8 +454,11 @@ _write_firewall_audit_report() {
     {
         printf '================================================================================\n'
         printf 'ALMALINUX-SETUP FIREWALL AUDIT & RECONCILIATION REPORT\n'
-        printf 'Generated UTC : %s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-        printf 'Default Zone  : %s\n' "$zone"
+        printf 'Generated UTC     : %s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+        printf 'Default Zone      : %s (target=%s)\n' "$zone" "${FIREWALL_ZONE_TARGET:-default}"
+        printf 'Primary Interface : %s (zone=%s)\n' "${_FW_PRIMARY_IFACE:-unknown}" "${_FW_PRIMARY_IFACE_ZONE:-default (${zone})}"
+        printf 'IPv4 Policy       : inbound allowlist on %s; masquerade=%s; Docker manages container NAT/bridges\n' "$zone" "${FIREWALL_ALLOW_MASQUERADE:-false}"
+        printf 'IPv6 Policy       : inbound allowlist on %s; dhcpv6-client=%s; icmp-blocks=%s\n' "$zone" "${FIREWALL_ALLOW_DHCPV6:-false}" "${FIREWALL_ICMP_BLOCKS:-none (PMTUD/NDP preserved)}"
         printf '================================================================================\n\n'
         printf '1. Rules Kept / Allowed\n'
         if [[ "${#_FW_KEPT_LOG[@]}" -gt 0 ]]; then
@@ -555,7 +598,14 @@ module_06_firewall() {
     local target_policy="${FIREWALL_ZONE_TARGET:-default}"
     local ssh_port="${SSH_PORT:-22}"
 
-    # Detect all live/configured SSH ports BEFORE building allowlist
+    # Detect primary network interface and all live/configured SSH ports BEFORE changes
+    _FW_PRIMARY_IFACE="$(detect_primary_network_interface)"
+    if [[ -n "$_FW_PRIMARY_IFACE" ]]; then
+        log_info "Primary outbound network interface detected: ${_FW_PRIMARY_IFACE}"
+    else
+        log_warn "Could not auto-detect primary outbound network interface from routing table."
+    fi
+
     local ssh_ports=()
     local p
     while IFS= read -r p; do
@@ -615,6 +665,39 @@ module_06_firewall() {
             log_error "firewalld FirewallBackend is '${backend:-unknown}'; expected 'nftables' on AlmaLinux 10."
             return "$EXIT_VALIDATION"
         fi
+    fi
+
+    # Inspect primary interface zone binding and preview rules scheduled for removal
+    if [[ -n "$_FW_PRIMARY_IFACE" ]]; then
+        _FW_PRIMARY_IFACE_ZONE="$(firewall-cmd --get-zone-of-interface="$_FW_PRIMARY_IFACE" 2>/dev/null || true)"
+        log_info "Primary interface '${_FW_PRIMARY_IFACE}' firewalld zone: ${_FW_PRIMARY_IFACE_ZONE:-default (${zone})}"
+    fi
+
+    local preview_rm=()
+    local ex_raw ex_arr=() ex_item
+    ex_raw="$(firewall-cmd --permanent --zone="$zone" --list-services 2>/dev/null || true)"
+    if [[ -n "$ex_raw" ]]; then
+        read -r -a ex_arr <<<"$ex_raw"
+        for ex_item in "${ex_arr[@]}"; do
+            if ! _in_list "$ex_item" "${allowed_services[@]}"; then
+                preview_rm+=("service:${ex_item}")
+            fi
+        done
+    fi
+    ex_raw="$(firewall-cmd --permanent --zone="$zone" --list-ports 2>/dev/null || true)"
+    if [[ -n "$ex_raw" ]]; then
+        ex_arr=()
+        read -r -a ex_arr <<<"$ex_raw"
+        for ex_item in "${ex_arr[@]}"; do
+            if ! _in_list "$ex_item" "${allowed_ports[@]}"; then
+                preview_rm+=("port:${ex_item}")
+            fi
+        done
+    fi
+    if [[ "${#preview_rm[@]}" -gt 0 ]]; then
+        log_info "Pre-change audit: unauthorized entries scheduled for removal from '${zone}': ${preview_rm[*]}"
+    else
+        log_info "Pre-change audit: no unauthorized services/ports found in zone '${zone}'."
     fi
 
     # Back up existing firewalld config and snapshot rulesets before modification

@@ -53,6 +53,69 @@ verify_admin_not_in_docker_group() {
     return 0
 }
 
+# Verify Docker daemon keeps its default production firewall backend:
+# - Never force experimental Docker 29 "firewall-backend": "nftables"
+# - Never disable "iptables": false or "ip6tables": false (breaks container NAT/bridges)
+verify_docker_firewall_config() {
+    local daemon_json="${1:-${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}}"
+    if [[ ! -f "$daemon_json" ]]; then
+        return 0
+    fi
+    if command -v jq >/dev/null 2>&1; then
+        local fw_backend ipt ip6t
+        fw_backend="$(jq -r '."firewall-backend" // empty' "$daemon_json" 2>/dev/null || true)"
+        ipt="$(jq -r 'if has("iptables") then (.iptables | tostring) else "" end' "$daemon_json" 2>/dev/null || true)"
+        ip6t="$(jq -r 'if has("ip6tables") then (.ip6tables | tostring) else "" end' "$daemon_json" 2>/dev/null || true)"
+
+        if [[ "$fw_backend" == "nftables" ]]; then
+            log_error "Docker daemon.json enables experimental 'firewall-backend: nftables'. Keep the default production backend."
+            return 1
+        fi
+        if [[ "$ipt" == "false" || "$ip6t" == "false" ]]; then
+            log_error "Docker daemon.json disables iptables/ip6tables (iptables=${ipt:-default}, ip6tables=${ip6t:-default}); this breaks container networking."
+            return 1
+        fi
+    else
+        if grep -Eq '"firewall-backend"[[:space:]]*:[[:space:]]*"nftables"' "$daemon_json"; then
+            log_error "Docker daemon.json enables experimental 'firewall-backend: nftables'."
+            return 1
+        fi
+        if grep -Eq '"ip6?tables"[[:space:]]*:[[:space:]]*false' "$daemon_json"; then
+            log_error "Docker daemon.json disables iptables/ip6tables."
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Audit live Docker container port publications so internal services are not
+# inadvertently published on 0.0.0.0 / ::: outside Traefik (80/443).
+audit_docker_published_ports() {
+    if ! command -v docker >/dev/null 2>&1 || ! is_service_active docker; then
+        return 0
+    fi
+    local lines
+    lines="$(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)"
+    if [[ -z "$lines" ]]; then
+        log_debug "No running Docker containers to audit for published ports."
+        return 0
+    fi
+    local cname ports mapping host_port
+    while IFS=$'\t' read -r cname ports; do
+        [[ -z "$ports" ]] && continue
+        IFS=',' read -r -a _pmaps <<<"$ports"
+        for mapping in "${_pmaps[@]}"; do
+            mapping="${mapping#"${mapping%%[![:space:]]*}"}"
+            if [[ "$mapping" =~ ^(0\.0\.0\.0|\[::\]|::):([0-9]+)- ]]; then
+                host_port="${BASH_REMATCH[2]}"
+                if [[ "$host_port" != "80" && "$host_port" != "443" ]]; then
+                    log_warn "Container '${cname}' publishes non-Traefik port ${host_port} publicly (${mapping}). Bind internal services to 127.0.0.1 or private Compose networks."
+                fi
+            fi
+        done
+    done <<<"$lines"
+}
+
 # Verify Docker Unix socket has strict 0660 root:docker permissions (never world-accessible).
 verify_docker_socket_permissions() {
     local sock="${1:-/var/run/docker.sock}"
@@ -159,11 +222,16 @@ module_13_containers() {
         verify_docker_no_tcp_exposure "$daemon_json" || return "$EXIT_VALIDATION"
         log_ok "Verified zero Docker TCP socket exposure."
 
+        verify_docker_firewall_config "$daemon_json" || return "$EXIT_VALIDATION"
+        log_ok "Verified Docker default firewall backend preserved (no experimental nftables override, iptables/ip6tables intact)."
+
         verify_docker_socket_permissions "/var/run/docker.sock" || return "$EXIT_VALIDATION"
         log_ok "Verified /var/run/docker.sock permissions (0660 root:docker)."
 
         verify_admin_not_in_docker_group "${ADMIN_USER:-lane}" || return "$EXIT_VALIDATION"
         log_ok "Verified '${ADMIN_USER:-lane}' is not in the root-equivalent 'docker' group."
+
+        audit_docker_published_ports
 
         # Generate native Docker + Compose V2 Fish completions if Fish is enabled
         if [[ "${ENABLE_FISH_SHELL:-true}" == "true" && -f "${_SCRIPT_ROOT_13}/modules/12-tools.sh" ]]; then
