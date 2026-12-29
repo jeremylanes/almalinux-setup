@@ -6,23 +6,33 @@ Idempotent, auditable, ephemeral one-shot execution with pre-change backups, ope
 
 ---
 
-## Quick Start (One-Shot, Interactive, Zero Footprint)
+## Quick Start (Pinned & Verified One-Shot, Zero Footprint)
 
-Run on a fresh AlmaLinux 10 server with **zero parameters** (downloads to a temp directory, validates syntax, prompts interactively with sensible defaults, and removes temporary files on exit):
+Production execution enforces a pinned tag/commit SHA and SHA-256 verification by default (downloads to a temp directory, verifies SHA-256 and Bash syntax, runs `setup.sh`, and cleans up on exit):
+
+```bash
+curl -fsSL --proto '=https' --tlsv1.2 \
+  https://raw.githubusercontent.com/jeremylanes/almalinux-setup/<tag-or-sha>/install.sh \
+  -o /tmp/almalinux-setup.sh \
+&& sudo bash /tmp/almalinux-setup.sh --ref <tag-or-sha> --sha256 <64-hex> ; \
+rm -f /tmp/almalinux-setup.sh
+```
+
+Non-interactive automation:
+
+```bash
+sudo bash /tmp/almalinux-setup.sh --ref <tag-or-sha> --sha256 <64-hex> \
+  --all --non-interactive --server-name stark --ssh-pubkey-file /path/to/lane.pub
+```
+
+Development / mutable `main` branch (explicit opt-in required; never silent):
 
 ```bash
 curl -fsSL --proto '=https' --tlsv1.2 \
   https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \
   -o /tmp/almalinux-setup.sh \
-&& sudo bash /tmp/almalinux-setup.sh ; \
+&& sudo bash /tmp/almalinux-setup.sh --allow-unverified ; \
 rm -f /tmp/almalinux-setup.sh
-```
-
-Pinned / non-interactive mode (for automation):
-
-```bash
-sudo bash /tmp/almalinux-setup.sh --ref v1.0.0 --sha256 <64-hex> \
-  --all --non-interactive --server-name stark --ssh-pubkey-file /path/to/lane.pub
 ```
 
 ---
@@ -53,12 +63,12 @@ sudo bash /tmp/almalinux-setup.sh --ref v1.0.0 --sha256 <64-hex> \
 | **System & Identity** | CRB + EPEL 10, `chronyd`, `umask 027`, persistent UUID (`/etc/server-identity`, never regenerated), `hostnamectl` |
 | **Users & RBAC** | Admin `lane` (`wheel`, `ssh-users`), `visudo -cf` sudoers, `/opt/apps` isolation, POSIX ACL & `NOEXEC` sudo helpers (`modules/03-users.sh`) |
 | **OpenSSH & PQC** | Key-only auth, `PermitRootLogin no`, `AllowGroups ssh-users`, `StrictModes` + `/etc/pam.d/sshd` + `sshd -t`/`-T` gates, `mlkem768x25519-sha256` prioritized when supported (Ed25519 is classical), report at `/var/log/security/crypto-report.txt` |
-| **Firewall** | `firewalld` (`nftables`), primary interface & active/permanent zone/source audit, IPv4/IPv6 policy report, strict default-zone allowlist (`ssh`, `http`, `https`), removes unauthorized services/ports/source-ports/forward-ports/protocols/masquerade/`icmp-block-inversion`, read-only `nftables` inspection, report at `/var/log/security/firewall-audit-report.txt` |
+| **Firewall** | `firewalld` (`nftables`), primary interface & active/permanent zone/source audit, IPv4/IPv6 policy report, strict default-zone allowlist (`ssh`, `http`, `https`), removes unauthorized services/ports/source-ports/forward-ports/protocols/masquerade/`icmp-block-inversion`, inspects custom policies (`--info-policy`) and external `nftables` rules, fails closed (`FIREWALL_STRICT_AUDIT="true"`) on unreconciled bypasses, report at `/var/log/security/firewall-audit-report.txt` |
 | **SELinux & Fail2ban** | SELinux `Enforcing` + `container-selinux` contexts; Fail2ban `sshd` jail (`firewallcmd-rich-rules`, OpenSSH 9.9 `sshd-session` match) |
 | **Audit & Logging** | `audit` + `audit-rules` (`augenrules --load`), persistent `journald`, `rsyslog` + logrotate, optional TLS remote forwarding + SELinux-safe `audisp-syslog` |
 | **Updates & Kernel** | `dnf-automatic` (security updates only, `reboot = never` default), Docker-safe `sysctl` hardening, core dumps disabled |
 | **Tools & Fish** | `neovim`, `bat`, `btop`, `git`, `herdr` (SHA-256 verified), `fish`, `rg`, `fd-find`, `fzf`, `jq`, `ncdu`, `rsync`, `tree`, `lsof`, `strace`, `tcpdump`, `bind-utils`, `iproute`, `iputils`, `bash-completion`, `chrony` (no `htop`/`tmux`/`zellij`) |
-| **Containers** | Official Docker CE + Compose V2 (`gpgcheck=1`), hardened `daemon.json` keeping default production firewall backend (no experimental `nftables`, `iptables`/`ip6tables` intact), `0660 root:docker` socket, no TCP `2375`/`2376`, `lane` never added to `docker` group |
+| **Containers** | Official Docker CE + Compose V2 (`gpgcheck=1`), hardened `daemon.json` keeping default production firewall backend (no experimental `nftables`, `iptables`/`ip6tables` intact), `0660 root:docker` socket, no TCP `2375`/`2376`, `lane` never added to `docker` group, strict Traefik-only wildcard port audit (`80`/`443`) |
 
 ---
 
@@ -103,7 +113,8 @@ grant_sudo_command api-deploy /usr/local/bin/api-healthcheck
 ## Security Notes, Rollback & Known Limitations
 
 - **Independent SSH validation**: `sshd -t`/`-T` does not prove external login works. Keep session 1 open, confirm login from a second terminal, and verify `root` and password logins are rejected. The check prints `VALIDATION SSH EXTERNE REQUISE` until confirmed.
-- **Firewall & Docker**: Docker manages its own bridge/NAT rules (default backend preserved; experimental Docker 29 `firewall-backend: nftables` is NOT forced and `iptables`/`ip6tables` are NOT disabled). Because Docker rules can bypass `firewalld` `INPUT` filtering for wildcard binds, use Traefik for `80`/`443`, bind internal services to `127.0.0.1` or private Compose networks, and verify externally with `nmap`.
+- **Firewall & Docker**: Docker manages its own bridge/NAT rules (default backend preserved; experimental Docker 29 `firewall-backend: nftables` is NOT forced and `iptables`/`ip6tables` are NOT disabled). Because Docker rules bypass `firewalld` `INPUT` filtering for wildcard binds, `13-containers.sh` and `15-validation.sh` **fail** if any non-Traefik container binds `80`/`443` or any container binds other wildcard ports (`0.0.0.0`/`:::`). Bind internal services to `127.0.0.1` or private Compose networks behind Traefik, and verify externally with `nmap`.
+- **Firewall fail-closed audit (`FIREWALL_STRICT_AUDIT="true"`)**: if the primary interface belongs to another zone, or unmanaged active zones, source bindings, permissive rich rules, deprecated `--direct` rules, custom policies, or external `nftables` tables bypass `FIREWALL_DEFAULT_ZONE`, `06-firewall.sh` records `Compliance Status : INCOMPLETE` and fails explicitly instead of pretending the allowlist is global.
 - **Passwordless admin sudo (`ADMIN_SUDO_NOPASSWD="true"`)**: convenient for key-only admin workflows (all sudo I/O logged to `/var/log/security/sudo.log` and `auditd`), but compromising the admin session grants root without a second local password. Set `"false"` in `config/local.conf` to require a local password.
 - **Rollback boundaries**: every mutating run stores snapshots, `shell-backup.tsv`, and an `operations.tsv` ledger under `/var/backups/almalinux-setup/`. `rollback_session` restores files, permissions, owners, SELinux contexts, recorded login shells (when safe), and reloads affected services, printing a `rollback-report.txt` distinguishing restored, partial, and **non-reversible** operations (RPM packages are never auto-uninstalled; users/groups are never auto-deleted).
 - **Local logs**: local `auditd`/`journald` logs cannot prevent tampering by a compromised `root`. Enable `RSYSLOG_REMOTE_ENABLED="true"` in `config/logging.conf` to forward logs over TLS to an independent append-only/WORM collector.

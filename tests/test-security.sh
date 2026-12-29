@@ -117,6 +117,7 @@ for a in "$@"; do
         --get-zones) action="get-zones" ;;
         --get-active-zones) action="get-active-zones" ;;
         --get-policies) action="get-policies" ;;
+        --info-policy=*) action="info-policy"; arg="${a#*=}" ;;
         --get-all-rules) action="direct-rules" ;;
         --query-masquerade) action="query-masquerade" ;;
         --remove-masquerade) action="remove-masquerade" ;;
@@ -164,7 +165,10 @@ case "$action" in
         printf 'public\n  interfaces: eth0\ntrusted\n  sources: 198.51.100.0/24\ndocker\n  interfaces: docker0\n'
         ;;
     get-policies)
-        printf 'allow-host-ipv6 docker-forwarding\n'
+        printf 'allow-host-ipv6 docker-forwarding custom-allow\n'
+        ;;
+    info-policy)
+        printf '%s (active)\n  target: ACCEPT\n  ingress-zones: ANY\n  egress-zones: HOST\n  services: http\n' "$arg"
         ;;
     query-service) grep -Fxq "$arg" "$sf" ;;
     add-service) grep -Fxq "$arg" "$sf" || printf '%s\n' "$arg" >>"$sf" ;;
@@ -205,6 +209,9 @@ assert_ok "firewall_audit_extended_state audits active zones, sources, rich rule
 assert_ok "firewall audit recorded permanent rich-rule limitation" grep -Fq "Permanent rich-rule not auto-pruned" <<<"${_FW_LIMITATIONS_LOG[*]}"
 assert_ok "firewall audit recorded source-based zone precedence limitation" grep -Fq "Source bindings in zone 'trusted'" <<<"${_FW_LIMITATIONS_LOG[*]}"
 assert_ok "firewall audit recorded permanent non-default zone source binding" grep -Fq "Permanent zone 'trusted' source bindings" <<<"${_FW_LIMITATIONS_LOG[*]}"
+assert_ok "firewall audit recorded blocking finding for non-default active zone 'trusted'" grep -Fq "Active non-default zone 'trusted'" <<<"${_FW_AUDIT_BLOCKERS[*]}"
+assert_ok "firewall audit inspected custom policy 'custom-allow' and flagged blocker" grep -Fq "Custom firewalld policy 'custom-allow'" <<<"${_FW_AUDIT_BLOCKERS[*]}"
+assert_ok "firewall audit recorded blocker for unpruned permanent permissive rich-rule" grep -Fq "Permanent permissive rich-rule in zone 'public'" <<<"${_FW_AUDIT_BLOCKERS[*]}"
 
 # Test primary network interface detection via mocked ip command
 cat >"${TMP_DIR}/bin/ip" <<'MOCKIP'
@@ -371,6 +378,16 @@ chmod 0660 "$FAKE_SOCK"
 assert_ok "verify_docker_socket_permissions accepts mode 0660" verify_docker_socket_permissions "$FAKE_SOCK"
 chmod 0666 "$FAKE_SOCK"
 assert_fail "verify_docker_socket_permissions rejects world-accessible 0666" verify_docker_socket_permissions "$FAKE_SOCK"
+
+# Strict Docker published-port policy: only Traefik may bind wildcard 80/443
+GOOD_DOCKER_PORTS="$(printf 'traefik\ttraefik:v3.2\t0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp\napi\tmyapp:1.0\t127.0.0.1:8000->8000/tcp\n')"
+BAD_NON_TRAEFIK_80="$(printf 'web\tnginx:latest\t0.0.0.0:80->80/tcp\n')"
+BAD_INTERNAL_PORT="$(printf 'redis\tredis:7\t0.0.0.0:6379->6379/tcp\n')"
+BAD_TRAEFIK_DASH="$(printf 'traefik\ttraefik:v3.2\t0.0.0.0:8080->8080/tcp\n')"
+assert_ok "validate_docker_published_ports_lines allows Traefik 80/443 + loopback internal port" validate_docker_published_ports_lines "$GOOD_DOCKER_PORTS"
+assert_fail "validate_docker_published_ports_lines rejects non-Traefik container binding 80" validate_docker_published_ports_lines "$BAD_NON_TRAEFIK_80"
+assert_fail "validate_docker_published_ports_lines rejects internal port 6379 on 0.0.0.0" validate_docker_published_ports_lines "$BAD_INTERNAL_PORT"
+assert_fail "validate_docker_published_ports_lines rejects Traefik dashboard 8080 on 0.0.0.0" validate_docker_published_ports_lines "$BAD_TRAEFIK_DASH"
 
 printf '\n=== 8. Identity SERVER_DOMAIN FQDN & Users RBAC Safety ===\n'
 # shellcheck source=../modules/02-identity.sh

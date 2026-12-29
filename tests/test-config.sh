@@ -307,6 +307,12 @@ BAD_TEST_SHA="0000000000000000000000000000000000000000000000000000000000000000"
 
 assert_fail "install.sh aborts on SHA-256 mismatch" \
     "${SCRIPT_DIR}/install.sh" --archive "$TEST_TARBALL" --sha256 "$BAD_TEST_SHA" --version
+assert_fail "install.sh fails closed when --sha256 omitted without --allow-unverified" \
+    "${SCRIPT_DIR}/install.sh" --archive "$TEST_TARBALL" --version
+assert_fail "install.sh fails closed on mutable --ref main without --allow-unverified" \
+    "${SCRIPT_DIR}/install.sh" --ref main --sha256 "$TEST_SHA" --version
+assert_ok "install.sh allows explicit --allow-unverified opt-in for dev/testing" \
+    "${SCRIPT_DIR}/install.sh" --archive "$TEST_TARBALL" --allow-unverified --version
 assert_ok "install.sh runs setup.sh ephemerally (default mode leaves nothing behind)" \
     "${SCRIPT_DIR}/install.sh" --archive "$TEST_TARBALL" --sha256 "$TEST_SHA" --install-dir "${TMP_TEST_DIR}/should-not-exist" --version
 assert_fail "ephemeral mode did not create install-dir" test -e "${TMP_TEST_DIR}/should-not-exist"

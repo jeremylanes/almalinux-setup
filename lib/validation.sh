@@ -316,6 +316,16 @@ validate_all_configs() {
         errors=1
     fi
 
+    if ! validate_bool "${FIREWALL_STRICT_AUDIT:-true}"; then
+        log_error "FIREWALL_STRICT_AUDIT must be 'true' or 'false'."
+        errors=1
+    fi
+
+    if ! validate_bool "${FIREWALL_MOVE_PRIMARY_IFACE:-false}"; then
+        log_error "FIREWALL_MOVE_PRIMARY_IFACE must be 'true' or 'false'."
+        errors=1
+    fi
+
     # SSH validations
     if ! validate_port "${SSH_PORT:-}"; then
         log_error "Invalid SSH_PORT '${SSH_PORT:-}'. Must be 1-65535."
@@ -357,6 +367,19 @@ validate_all_configs() {
     fi
     if [[ "${DOCKER_AUTO_ADD_USERS:-}" != "false" ]]; then
         log_error "Security invariant violated: DOCKER_AUTO_ADD_USERS must remain 'false'."
+        errors=1
+    fi
+    if [[ -n "${DOCKER_PUBLIC_PROXY_PORTS:-}" ]]; then
+        local _dp
+        for _dp in ${DOCKER_PUBLIC_PROXY_PORTS}; do
+            if ! validate_port "$_dp"; then
+                log_error "Invalid port '${_dp}' in DOCKER_PUBLIC_PROXY_PORTS."
+                errors=1
+            fi
+        done
+    fi
+    if [[ -z "${DOCKER_PUBLIC_PROXY_IMAGES:-}" ]]; then
+        log_error "DOCKER_PUBLIC_PROXY_IMAGES must not be empty."
         errors=1
     fi
 

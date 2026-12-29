@@ -29,8 +29,9 @@ _cleanup_installer() {
 main() {
     local version="1.0.0"
     local repo="jeremylanes/almalinux-setup"
-    local ref="main"
+    local ref=""
     local expected_sha256="${ALMALINUX_SETUP_SHA256:-}"
+    local allow_unverified=0
     local keep_installed=0
     local install_dir="/opt/almalinux-setup"
     local symlink_path="/usr/local/sbin/almalinux-setup"
@@ -42,17 +43,18 @@ main() {
         cat <<EOF
 almalinux-setup one-shot runner v${version}
 
-Downloads almalinux-setup into a temporary directory, verifies archive syntax
-(and SHA-256 when provided), runs setup.sh directly, and cleans up everything
-on exit. Pass --keep to install permanently into /opt/almalinux-setup.
+Downloads almalinux-setup into a temporary directory, enforces pinned ref and
+SHA-256 integrity verification by default, validates Bash syntax, runs setup.sh,
+and cleans up temporary files on exit. Pass --keep to install under /opt/almalinux-setup.
 
 Usage:
-  sudo bash install.sh [RUNNER OPTIONS] [SETUP.SH OPTIONS...]
+  sudo bash install.sh --ref <tag|sha> --sha256 <64-hex> [RUNNER OPTIONS] [SETUP.SH OPTIONS...]
 
 Runner Options:
   --repo <owner/name>   GitHub repository (default: jeremylanes/almalinux-setup)
-  --ref <tag|sha|br>    Git tag, commit SHA, or branch (default: main)
-  --sha256 <64-hex>     Verify downloaded archive against expected SHA-256 digest
+  --ref <tag|sha>       Pinned Git tag or commit SHA (required unless --allow-unverified)
+  --sha256 <64-hex>     Expected archive SHA-256 digest (required unless --allow-unverified)
+  --allow-unverified    Explicitly allow mutable branch (main) or unverified SHA-256 (dev only)
   --keep                Keep files installed in /opt/almalinux-setup after run
   --install-dir <dir>   Target directory when using --keep (default: /opt/almalinux-setup)
   --no-symlink          Do not create /usr/local/sbin/almalinux-setup with --keep
@@ -64,11 +66,11 @@ All other options (--all, --dry-run, --check, --report, --rollback, --module,
 --server-name, --ssh-pubkey, --ssh-pubkey-file, --non-interactive, --verbose,
 --help, --version) are forwarded directly to setup.sh.
 
-Example (configure a fresh server interactively with zero parameters):
+Example (pinned production run):
   curl -fsSL --proto '=https' --tlsv1.2 \\
-    https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \\
+    https://raw.githubusercontent.com/jeremylanes/almalinux-setup/<tag-or-sha>/install.sh \\
     -o /tmp/almalinux-setup.sh \\
-  && sudo bash /tmp/almalinux-setup.sh ; \\
+  && sudo bash /tmp/almalinux-setup.sh --ref <tag-or-sha> --sha256 <64-hex> ; \\
   rm -f /tmp/almalinux-setup.sh
 EOF
     }
@@ -94,6 +96,10 @@ EOF
                 [[ "$#" -ge 2 ]] || { log_error "--sha256 requires a 64-hex digest."; exit 2; }
                 expected_sha256="${2,,}"
                 shift 2
+                ;;
+            --allow-unverified)
+                allow_unverified=1
+                shift
                 ;;
             --keep)
                 keep_installed=1
@@ -133,17 +139,41 @@ EOF
         esac
     done
 
-    # Strict input validation
+    # Strict input validation & fail-closed reproducibility/integrity gates
     if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
         log_error "Invalid GitHub repository format: '${repo}'"
         exit 5
     fi
-    if [[ -z "$ref" || "$ref" == *".."* || ! "$ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+    if [[ -z "$local_archive" ]]; then
+        if [[ -z "$ref" ]]; then
+            if [[ "$allow_unverified" -eq 1 ]]; then
+                ref="main"
+            else
+                log_error "Refusing unpinned download: pass --ref <tag-or-commit-sha> --sha256 <64-hex> (or explicit --allow-unverified for dev)."
+                exit 5
+            fi
+        fi
+        if [[ "$ref" == *".."* || ! "$ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            log_error "Invalid git ref: '${ref}'"
+            exit 5
+        fi
+        if [[ "$ref" == "main" || "$ref" == "master" ]]; then
+            if [[ "$allow_unverified" -ne 1 ]]; then
+                log_error "Refusing mutable branch ref '${ref}' without --allow-unverified. Pin a release tag or commit SHA (--ref v1.0.0 --sha256 <64-hex>)."
+                exit 5
+            fi
+            log_warn "Explicit --allow-unverified set: using mutable branch ref '${ref}'."
+        fi
+    elif [[ -n "$ref" && ( "$ref" == *".."* || ! "$ref" =~ ^[A-Za-z0-9._/-]+$ ) ]]; then
         log_error "Invalid git ref: '${ref}'"
         exit 5
     fi
     if [[ -n "$expected_sha256" && ! "$expected_sha256" =~ ^[0-9a-f]{64}$ ]]; then
         log_error "Invalid SHA-256 digest (must be 64 lowercase hex characters)."
+        exit 5
+    fi
+    if [[ -z "$expected_sha256" && "$allow_unverified" -ne 1 ]]; then
+        log_error "Refusing unverified archive: --sha256 <64-hex> is required by default (pass --allow-unverified only for development/testing)."
         exit 5
     fi
     if [[ "$keep_installed" -eq 1 ]]; then
@@ -188,10 +218,6 @@ EOF
             exit 3
         fi
 
-        if [[ "$ref" == "main" || "$ref" == "master" ]]; then
-            log_warn "Using mutable branch ref '${ref}'. For production reproducibility, pin a tag (--ref v1.0.0) or commit SHA with --sha256."
-        fi
-
         local download_url="https://codeload.github.com/${repo}/tar.gz/${ref}"
         log_info "Downloading ${download_url}..."
         if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 \
@@ -212,7 +238,7 @@ EOF
         fi
         log_ok "SHA-256 integrity verified."
     else
-        log_warn "No --sha256 supplied; skipping pinned archive digest check."
+        log_warn "Explicit --allow-unverified set: skipping pinned SHA-256 check (digest=${actual_sha256})."
     fi
 
     local extract_dir="${tmp_dir}/extracted"

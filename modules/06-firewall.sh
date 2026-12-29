@@ -9,6 +9,7 @@ _FW_KEPT_LOG=()
 _FW_REMOVED_LOG=()
 _FW_CONTROLLED_LOG=()
 _FW_LIMITATIONS_LOG=()
+_FW_AUDIT_BLOCKERS=()
 _FW_PRIMARY_IFACE=""
 _FW_PRIMARY_IFACE_ZONE=""
 
@@ -17,6 +18,7 @@ _fw_reset_report_buffers() {
     _FW_REMOVED_LOG=()
     _FW_CONTROLLED_LOG=()
     _FW_LIMITATIONS_LOG=()
+    _FW_AUDIT_BLOCKERS=()
     _FW_PRIMARY_IFACE=""
     _FW_PRIMARY_IFACE_ZONE=""
 }
@@ -126,10 +128,13 @@ firewall_restore_backup() {
     log_ok "Restored firewalld configuration from ${session_dir}."
 }
 
-# Audit ALL active zones, interfaces, rich rules, direct rules, policies, and
-# external nftables tables without blindly breaking VPS or Docker networking.
+# Audit ALL active & permanent zones, interfaces, sources, rich rules, direct
+# rules, custom policies (via --info-policy), and external nftables tables (via
+# nft list table) without blindly breaking VPS or Docker networking.
+# Populates _FW_AUDIT_BLOCKERS for any unreconciled bypass of default_zone.
 firewall_audit_extended_state() {
     local default_zone="$1"
+    local active_zones=()
 
     # 1. Active zones, interface bindings, and source bindings (sources take precedence over interfaces in firewalld)
     local active_zones_raw
@@ -139,12 +144,17 @@ firewall_audit_extended_state() {
         while IFS= read -r zline; do
             if [[ "$zline" =~ ^[A-Za-z0-9_.-]+$ ]]; then
                 current_z="$zline"
+                active_zones+=("$current_z")
                 if [[ "$current_z" == "$default_zone" || "$current_z" == "docker" ]]; then
                     _FW_KEPT_LOG+=("active-zone: ${current_z}")
                 else
-                    log_warn "Unexpected active firewalld zone detected: '${current_z}' (review manually; not deleted automatically to avoid severing VPS management/VLAN interfaces)."
-                    _FW_CONTROLLED_LOG+=("non-default active-zone (review required): ${current_z}")
-                    _FW_LIMITATIONS_LOG+=("Zone '${current_z}' has bound interfaces/sources outside default zone '${default_zone}'; reconcile manually if unused.")
+                    local z_svcs z_ports z_rich
+                    z_svcs="$(firewall-cmd --zone="$current_z" --list-services 2>/dev/null || true)"
+                    z_ports="$(firewall-cmd --zone="$current_z" --list-ports 2>/dev/null || true)"
+                    z_rich="$(firewall-cmd --zone="$current_z" --list-rich-rules 2>/dev/null | tr '\n' ';' || true)"
+                    log_error "Unreconciled active firewalld zone '${current_z}' outside '${default_zone}' (services='${z_svcs:-none}', ports='${z_ports:-none}', rich='${z_rich:-none}')."
+                    _FW_CONTROLLED_LOG+=("non-default active-zone (unreconciled): ${current_z} [services=${z_svcs:-none}; ports=${z_ports:-none}]")
+                    _FW_AUDIT_BLOCKERS+=("Active non-default zone '${current_z}' bypasses '${default_zone}' allowlist (services='${z_svcs:-none}', ports='${z_ports:-none}').")
                 fi
 
                 # Audit zone sources explicitly (runtime and permanent)
@@ -153,8 +163,9 @@ firewall_audit_extended_state() {
                 z_sources_perm="$(firewall-cmd --permanent --zone="$current_z" --list-sources 2>/dev/null || true)"
                 if [[ -n "$z_sources_rt" || -n "$z_sources_perm" ]]; then
                     if [[ "$current_z" != "$default_zone" && "$current_z" != "docker" ]]; then
-                        log_warn "Zone '${current_z}' has source bindings (runtime='${z_sources_rt:-none}', permanent='${z_sources_perm:-none}'); source rules override interface zone bindings."
+                        log_error "Zone '${current_z}' has source bindings (runtime='${z_sources_rt:-none}', permanent='${z_sources_perm:-none}'); source rules override interface zone '${default_zone}'."
                         _FW_LIMITATIONS_LOG+=("Source bindings in zone '${current_z}' (runtime='${z_sources_rt:-none}', permanent='${z_sources_perm:-none}') override interface zone '${default_zone}'.")
+                        _FW_AUDIT_BLOCKERS+=("Source bindings in zone '${current_z}' (runtime='${z_sources_rt:-none}', permanent='${z_sources_perm:-none}') bypass '${default_zone}'.")
                     else
                         _FW_CONTROLLED_LOG+=("zone '${current_z}' sources: runtime='${z_sources_rt:-none}' permanent='${z_sources_perm:-none}'")
                     fi
@@ -174,8 +185,9 @@ firewall_audit_extended_state() {
             [[ -z "$pz" || "$pz" == "$default_zone" || "$pz" == "docker" ]] && continue
             pz_src="$(firewall-cmd --permanent --zone="$pz" --list-sources 2>/dev/null || true)"
             if [[ -n "$pz_src" ]]; then
-                log_warn "Permanent non-default zone '${pz}' has source bindings ('${pz_src}'); sources bypass interface zone '${default_zone}'."
+                log_error "Permanent non-default zone '${pz}' has source bindings ('${pz_src}'); sources bypass interface zone '${default_zone}'."
                 _FW_LIMITATIONS_LOG+=("Permanent zone '${pz}' source bindings ('${pz_src}') take precedence over '${default_zone}'.")
+                _FW_AUDIT_BLOCKERS+=("Permanent zone '${pz}' source bindings ('${pz_src}') bypass '${default_zone}'.")
             fi
         done
     fi
@@ -183,51 +195,69 @@ firewall_audit_extended_state() {
     # Verify primary network interface zone alignment
     if [[ -n "${_FW_PRIMARY_IFACE:-}" ]]; then
         if [[ -n "${_FW_PRIMARY_IFACE_ZONE:-}" && "${_FW_PRIMARY_IFACE_ZONE}" != "$default_zone" ]]; then
-            log_warn "Primary interface '${_FW_PRIMARY_IFACE}' is bound to zone '${_FW_PRIMARY_IFACE_ZONE}' (not '${default_zone}'). Review manually before moving interfaces."
+            log_error "Primary interface '${_FW_PRIMARY_IFACE}' is bound to zone '${_FW_PRIMARY_IFACE_ZONE}' (not '${default_zone}'); '${default_zone}' allowlist does NOT protect it."
             _FW_CONTROLLED_LOG+=("primary interface '${_FW_PRIMARY_IFACE}' bound to non-default zone '${_FW_PRIMARY_IFACE_ZONE}'")
             _FW_LIMITATIONS_LOG+=("Primary interface '${_FW_PRIMARY_IFACE}' is in zone '${_FW_PRIMARY_IFACE_ZONE}', not '${default_zone}'; rules in '${default_zone}' do not filter it until rebound.")
+            _FW_AUDIT_BLOCKERS+=("Primary interface '${_FW_PRIMARY_IFACE}' is in zone '${_FW_PRIMARY_IFACE_ZONE}' instead of '${default_zone}' (set FIREWALL_MOVE_PRIMARY_IFACE=true or rebind manually).")
         else
             _FW_KEPT_LOG+=("primary interface '${_FW_PRIMARY_IFACE}' -> zone '${default_zone}'")
         fi
     fi
 
-    # 2. Rich rules (permanent and runtime) on default zone
+    # 2. Rich rules (permanent and runtime) across default_zone AND all non-docker active zones
+    local audit_zones=("$default_zone")
+    local az
+    for az in "${active_zones[@]}"; do
+        [[ "$az" == "$default_zone" || "$az" == "docker" ]] && continue
+        audit_zones+=("$az")
+    done
+
     local rr
-    while IFS= read -r rr; do
-        [[ -z "$rr" ]] && continue
-        if [[ "$rr" == *"reject"* || "$rr" == *"drop"* ]]; then
-            _FW_CONTROLLED_LOG+=("permanent rich-rule (deny/ban kept): ${rr}")
-        elif [[ "${FIREWALL_PRUNE_UNKNOWN_RICH_RULES:-false}" == "true" ]]; then
-            firewall-cmd --permanent --zone="$default_zone" --remove-rich-rule="$rr" >/dev/null
-            log_warn "Removed unauthorized permanent rich-rule: ${rr}"
-            _FW_REMOVED_LOG+=("permanent rich-rule: ${rr}")
-        else
-            log_warn "Permanent rich-rule present in zone '${default_zone}' (kept for review; set FIREWALL_PRUNE_UNKNOWN_RICH_RULES=true to prune): ${rr}"
-            _FW_CONTROLLED_LOG+=("permanent rich-rule (review required): ${rr}")
-            _FW_LIMITATIONS_LOG+=("Permanent rich-rule not auto-pruned: ${rr}")
-        fi
-    done < <(firewall-cmd --permanent --zone="$default_zone" --list-rich-rules 2>/dev/null || true)
+    for az in "${audit_zones[@]}"; do
+        while IFS= read -r rr; do
+            [[ -z "$rr" ]] && continue
+            if [[ "$rr" == *"reject"* || "$rr" == *"drop"* ]]; then
+                _FW_CONTROLLED_LOG+=("permanent rich-rule in '${az}' (deny/ban kept): ${rr}")
+            elif [[ "$az" == "$default_zone" && "${FIREWALL_PRUNE_UNKNOWN_RICH_RULES:-false}" == "true" ]]; then
+                firewall-cmd --permanent --zone="$default_zone" --remove-rich-rule="$rr" >/dev/null
+                log_warn "Removed unauthorized permanent rich-rule: ${rr}"
+                _FW_REMOVED_LOG+=("permanent rich-rule (${az}): ${rr}")
+            else
+                log_error "Unreconciled permanent rich-rule permitting traffic in zone '${az}': ${rr}"
+                _FW_CONTROLLED_LOG+=("permanent rich-rule in '${az}' (unreconciled): ${rr}")
+                _FW_LIMITATIONS_LOG+=("Permanent rich-rule not auto-pruned (${az}): ${rr}")
+                _FW_AUDIT_BLOCKERS+=("Permanent permissive rich-rule in zone '${az}' bypasses allowlist: ${rr}")
+            fi
+        done < <(firewall-cmd --permanent --zone="$az" --list-rich-rules 2>/dev/null || true)
 
-    while IFS= read -r rr; do
-        [[ -z "$rr" ]] && continue
-        _FW_CONTROLLED_LOG+=("runtime rich-rule (e.g., fail2ban): ${rr}")
-    done < <(firewall-cmd --zone="$default_zone" --list-rich-rules 2>/dev/null || true)
+        while IFS= read -r rr; do
+            [[ -z "$rr" ]] && continue
+            if [[ "$rr" == *"reject"* || "$rr" == *"drop"* ]]; then
+                _FW_CONTROLLED_LOG+=("runtime rich-rule in '${az}' (deny/ban, e.g. fail2ban): ${rr}")
+            else
+                log_error "Runtime permissive rich-rule detected in zone '${az}': ${rr}"
+                _FW_CONTROLLED_LOG+=("runtime rich-rule in '${az}' (permissive): ${rr}")
+                _FW_AUDIT_BLOCKERS+=("Runtime permissive rich-rule in zone '${az}' bypasses allowlist: ${rr}")
+            fi
+        done < <(firewall-cmd --zone="$az" --list-rich-rules 2>/dev/null || true)
+    done
 
-    # 3. Direct rules (deprecated on AlmaLinux 10; audit & report explicitly)
+    # 3. Direct rules (deprecated on AlmaLinux 10; audit & flag as blocking bypass)
     local direct_rules
     direct_rules="$(firewall-cmd --direct --get-all-rules 2>/dev/null || true)"
     if [[ -n "$direct_rules" ]]; then
-        log_warn "Deprecated firewalld --direct rules detected (not flushed automatically to avoid breaking active VPN/container rules):"
+        log_error "Deprecated firewalld --direct rules detected (bypass zone allowlists; not auto-flushed):"
         while IFS= read -r rr; do
             [[ -z "$rr" ]] && continue
-            _FW_CONTROLLED_LOG+=("direct-rule (deprecated, review): ${rr}")
+            _FW_CONTROLLED_LOG+=("direct-rule (deprecated, unreconciled): ${rr}")
+            _FW_AUDIT_BLOCKERS+=("Deprecated firewalld --direct rule bypasses zone allowlist: ${rr}")
         done <<<"$direct_rules"
         _FW_LIMITATIONS_LOG+=("Deprecated firewalld --direct rules exist and bypass zone allowlists; migrate or remove manually.")
     else
         _FW_KEPT_LOG+=("direct-rules: none (clean)")
     fi
 
-    # 4. Firewalld policies (e.g., docker-forwarding, allow-host-ipv6)
+    # 4. Firewalld policies: inspect custom policies with --info-policy
     local policies_raw policies=() pol
     policies_raw="$(firewall-cmd --get-policies 2>/dev/null || true)"
     if [[ -n "$policies_raw" ]]; then
@@ -239,16 +269,20 @@ firewall_audit_extended_state() {
                     _FW_KEPT_LOG+=("firewalld policy (system/docker): ${pol}")
                     ;;
                 *)
-                    log_info "Custom firewalld policy detected (kept under review): ${pol}"
-                    _FW_CONTROLLED_LOG+=("firewalld policy (review): ${pol}")
+                    local pol_info pol_summary
+                    pol_info="$(firewall-cmd --info-policy="$pol" 2>/dev/null || true)"
+                    pol_summary="$(printf '%s\n' "$pol_info" | awk -F': ' '/target:|ingress-zones:|egress-zones:|services:|ports:|rich rules:/ && $2 != "" { printf "%s=%s ", $1, $2 }' | sed 's/[[:space:]]\+/ /g; s/ $//' || true)"
+                    log_error "Custom firewalld policy '${pol}' detected (${pol_summary:-details unavailable}); not reconciled with target allowlist."
+                    _FW_CONTROLLED_LOG+=("firewalld policy (unreconciled): ${pol} [${pol_summary:-no details}]")
+                    _FW_AUDIT_BLOCKERS+=("Custom firewalld policy '${pol}' (${pol_summary:-uninspected}) may permit traffic outside '${default_zone}'.")
                     ;;
             esac
         done
     fi
 
-    # 5. External nftables tables outside firewalld
+    # 5. External nftables tables outside firewalld (inspect actual rules, not only table names)
     if command -v nft >/dev/null 2>&1; then
-        local tline
+        local tline fam tname rule_lines
         while IFS= read -r tline; do
             [[ -z "$tline" ]] && continue
             if [[ "$tline" == "table inet firewalld" ]]; then
@@ -257,9 +291,16 @@ firewall_audit_extended_state() {
                 _FW_CONTROLLED_LOG+=("nftables (Docker/compat): ${tline}")
                 _FW_LIMITATIONS_LOG+=("Docker/netfilter table '${tline}' operates outside firewalld zone INPUT filtering; bind internal containers to 127.0.0.1.")
             else
-                log_warn "External nftables table outside firewalld detected: ${tline}"
-                _FW_CONTROLLED_LOG+=("nftables (external, review): ${tline}")
-                _FW_LIMITATIONS_LOG+=("External nftables table '${tline}' is not managed by firewalld.")
+                fam="$(awk '{print $2}' <<<"$tline")"
+                tname="$(awk '{print $3}' <<<"$tline")"
+                rule_lines="0"
+                if [[ -n "$fam" && -n "$tname" ]]; then
+                    rule_lines="$(nft list table "$fam" "$tname" 2>/dev/null | grep -cE '^[[:space:]]+(accept|drop|reject|jump|goto|dnat|snat|masquerade|tcp|udp|ip|ip6|meta|ct|iif|oif)' || true)"
+                fi
+                log_error "External nftables table outside firewalld/Docker detected: ${tline} (~${rule_lines} rule statements)."
+                _FW_CONTROLLED_LOG+=("nftables (external, unreconciled): ${tline} (~${rule_lines} rules)")
+                _FW_LIMITATIONS_LOG+=("External nftables table '${tline}' (~${rule_lines} rules) is not managed by firewalld.")
+                _FW_AUDIT_BLOCKERS+=("Unmanaged external nftables table '${tline}' (~${rule_lines} rules) operates independently of firewalld.")
             fi
         done < <(nft list tables 2>/dev/null || true)
     fi
@@ -488,10 +529,16 @@ _write_firewall_audit_report() {
     tmp_rep="$(mktemp)"
     register_temp_path "$tmp_rep"
 
+    local compliance_status="PASS (no unreconciled firewalld/nftables bypasses detected)"
+    if [[ "${#_FW_AUDIT_BLOCKERS[@]}" -gt 0 ]]; then
+        compliance_status="INCOMPLETE (${#_FW_AUDIT_BLOCKERS[@]} unreconciled bypass(es) require action)"
+    fi
+
     {
         printf '================================================================================\n'
         printf 'ALMALINUX-SETUP FIREWALL AUDIT & RECONCILIATION REPORT\n'
         printf 'Generated UTC     : %s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+        printf 'Compliance Status : %s\n' "$compliance_status"
         printf 'Default Zone      : %s (target=%s)\n' "$zone" "${FIREWALL_ZONE_TARGET:-default}"
         printf 'Primary Interface : %s (zone=%s)\n' "${_FW_PRIMARY_IFACE:-unknown}" "${_FW_PRIMARY_IFACE_ZONE:-default (${zone})}"
         printf 'IPv4 Policy       : inbound allowlist on %s; masquerade=%s; Docker manages container NAT/bridges\n' "$zone" "${FIREWALL_ALLOW_MASQUERADE:-false}"
@@ -515,7 +562,13 @@ _write_firewall_audit_report() {
         else
             printf '  - None\n'
         fi
-        printf '\n4. Known Security Limitations (Must Be Verified Externally)\n'
+        printf '\n4. Blocking Findings (Unreconciled Bypasses of Allowlist)\n'
+        if [[ "${#_FW_AUDIT_BLOCKERS[@]}" -gt 0 ]]; then
+            printf '  - %s\n' "${_FW_AUDIT_BLOCKERS[@]}"
+        else
+            printf '  - None\n'
+        fi
+        printf '\n5. Known Security Limitations (Must Be Verified Externally)\n'
         printf '  - firewalld alone does NOT guarantee filtering of Docker containers bound to 0.0.0.0.\n'
         printf '  - Confirm real external exposure with: nmap -Pn -sT -p 1-65535 <server-ip>\n'
         if [[ "${#_FW_LIMITATIONS_LOG[@]}" -gt 0 ]]; then
@@ -747,6 +800,18 @@ module_06_firewall() {
         return "$EXIT_VALIDATION"
     }
 
+    # Explicitly rebind primary interface into target zone ONLY if operator opted in
+    # (after target zone already allows all active SSH ports above).
+    if [[ -n "$_FW_PRIMARY_IFACE" && -n "$_FW_PRIMARY_IFACE_ZONE" && "$_FW_PRIMARY_IFACE_ZONE" != "$zone" ]]; then
+        if [[ "${FIREWALL_MOVE_PRIMARY_IFACE:-false}" == "true" ]]; then
+            log_info "Moving primary interface '${_FW_PRIMARY_IFACE}' from '${_FW_PRIMARY_IFACE_ZONE}' to '${zone}' (SSH already allowed)..."
+            firewall-cmd --permanent --zone="$zone" --change-interface="$_FW_PRIMARY_IFACE" >/dev/null
+            firewall-cmd --reload >/dev/null
+            _FW_PRIMARY_IFACE_ZONE="$(firewall-cmd --get-zone-of-interface="$_FW_PRIMARY_IFACE" 2>/dev/null || true)"
+            log_ok "Primary interface '${_FW_PRIMARY_IFACE}' rebound to zone '${_FW_PRIMARY_IFACE_ZONE:-$zone}'."
+        fi
+    fi
+
     firewall_audit_extended_state "$zone"
     _audit_nftables_and_sockets "$zone" || return "$EXIT_VALIDATION"
     _module_06_check_docker_interaction
@@ -754,6 +819,19 @@ module_06_firewall() {
 
     if declare -f record_operation >/dev/null 2>&1; then
         record_operation "firewall" "partial" "Reconciled firewalld zone '${zone}' (target=${target_policy}, services=${allowed_services[*]}, ports=${allowed_ports[*]})"
+    fi
+
+    if [[ "${#_FW_AUDIT_BLOCKERS[@]}" -gt 0 ]]; then
+        log_error "Firewall audit found ${#_FW_AUDIT_BLOCKERS[@]} unreconciled bypass(es) outside zone '${zone}' (see ${FIREWALL_AUDIT_REPORT:-/var/log/security/firewall-audit-report.txt}):"
+        local _blk
+        for _blk in "${_FW_AUDIT_BLOCKERS[@]}"; do
+            log_error "  - ${_blk}"
+        done
+        if [[ "${FIREWALL_STRICT_AUDIT:-true}" == "true" ]]; then
+            log_error "FIREWALL_STRICT_AUDIT=true: refusing to report global allowlist compliance while unreconciled bypasses exist."
+            return "$EXIT_VALIDATION"
+        fi
+        log_warn "FIREWALL_STRICT_AUDIT=false: continuing despite unreconciled bypasses (operator accepted manual audit responsibility)."
     fi
 
     log_info "Active firewalld configuration after reconciliation:"

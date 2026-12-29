@@ -88,32 +88,78 @@ verify_docker_firewall_config() {
     return 0
 }
 
-# Audit live Docker container port publications so internal services are not
-# inadvertently published on 0.0.0.0 / ::: outside Traefik (80/443).
-audit_docker_published_ports() {
-    if ! command -v docker >/dev/null 2>&1 || ! is_service_active docker; then
-        return 0
+# Validate Docker published container ports from tab-separated lines:
+#   <container_name>\t<image>\t<ports>
+# Fails (return 1) if ANY wildcard-published port (0.0.0.0 / [::] / ::) is:
+#   - outside DOCKER_PUBLIC_PROXY_PORTS (default: 80 443), OR
+#   - published by a container whose image repository (before :tag or @digest) is
+#     NOT in DOCKER_PUBLIC_PROXY_IMAGES (Traefik).
+# Loopback binds (127.0.0.1 / [::1]) and private container networks pass cleanly.
+# Exported for unit testing and reused by 15-validation.sh and VM tests.
+validate_docker_published_ports_lines() {
+    local lines="$1"
+    local allowed_ports_str="${DOCKER_PUBLIC_PROXY_PORTS:-80 443}"
+    local allowed_images_str="${DOCKER_PUBLIC_PROXY_IMAGES:-traefik library/traefik docker.io/traefik docker.io/library/traefik}"
+
+    local allowed_ports=()
+    local allowed_images=()
+    if [[ -n "$allowed_ports_str" ]]; then
+        read -r -a allowed_ports <<<"$allowed_ports_str"
     fi
-    local lines
-    lines="$(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)"
-    if [[ -z "$lines" ]]; then
-        log_debug "No running Docker containers to audit for published ports."
-        return 0
+    if [[ -n "$allowed_images_str" ]]; then
+        read -r -a allowed_images <<<"$allowed_images_str"
     fi
-    local cname ports mapping host_port
-    while IFS=$'\t' read -r cname ports; do
-        [[ -z "$ports" ]] && continue
+
+    local violations=0
+    local cname cimage cimage_repo ports mapping host_port port_allowed img_allowed ap ai
+    while IFS=$'\t' read -r cname cimage ports; do
+        [[ -z "$cname" || -z "$ports" ]] && continue
+        cimage_repo="${cimage%%[:@]*}"
+        img_allowed=0
+        for ai in "${allowed_images[@]}"; do
+            if [[ "$cimage_repo" == "$ai" ]]; then
+                img_allowed=1
+                break
+            fi
+        done
         IFS=',' read -r -a _pmaps <<<"$ports"
         for mapping in "${_pmaps[@]}"; do
             mapping="${mapping#"${mapping%%[![:space:]]*}"}"
             if [[ "$mapping" =~ ^(0\.0\.0\.0|\[::\]|::):([0-9]+)- ]]; then
                 host_port="${BASH_REMATCH[2]}"
-                if [[ "$host_port" != "80" && "$host_port" != "443" ]]; then
-                    log_warn "Container '${cname}' publishes non-Traefik port ${host_port} publicly (${mapping}). Bind internal services to 127.0.0.1 or private Compose networks."
+                port_allowed=0
+                for ap in "${allowed_ports[@]}"; do
+                    if [[ "$host_port" == "$ap" ]]; then
+                        port_allowed=1
+                        break
+                    fi
+                done
+                if [[ "$port_allowed" -eq 0 ]]; then
+                    log_error "Unauthorized public Docker port: container '${cname}' (image=${cimage}) publishes port ${host_port} on wildcard (${mapping}). Bind internal services to 127.0.0.1 or private Compose networks."
+                    violations=$((violations + 1))
+                elif [[ "$img_allowed" -eq 0 ]]; then
+                    log_error "Unauthorized proxy port binding: non-Traefik container '${cname}' (image=${cimage}) publishes public port ${host_port} (${mapping}). Only Traefik (${allowed_images_str}) may bind public ports ${allowed_ports_str}."
+                    violations=$((violations + 1))
                 fi
             fi
         done
     done <<<"$lines"
+
+    [[ "$violations" -eq 0 ]]
+}
+
+# Audit live Docker container port publications; returns non-zero on unauthorized exposure.
+audit_docker_published_ports() {
+    if ! command -v docker >/dev/null 2>&1 || ! is_service_active docker; then
+        return 0
+    fi
+    local lines
+    lines="$(docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}' 2>/dev/null || true)"
+    if [[ -z "$lines" ]]; then
+        log_debug "No running Docker containers to audit for published ports."
+        return 0
+    fi
+    validate_docker_published_ports_lines "$lines"
 }
 
 # Verify Docker Unix socket has strict 0660 root:docker permissions (never world-accessible).
@@ -207,12 +253,23 @@ module_13_containers() {
 
     if [[ "$DRY_RUN" -eq 0 ]]; then
         if is_service_active firewalld; then
-            firewall-cmd --reload >/dev/null 2>&1 || true
+            if ! firewall-cmd --reload >/dev/null; then
+                log_error "firewall-cmd --reload failed before restarting Docker; aborting to preserve consistent firewall state."
+                return "$EXIT_VALIDATION"
+            fi
             # Restart Docker after firewalld reload (or daemon.json change) so
             # Docker's netfilter chains and docker zone are guaranteed intact.
             systemctl restart docker
+            if ! is_service_active firewalld || ! is_service_active docker; then
+                log_error "Post-reload check failed: firewalld or docker is inactive after restart."
+                return "$EXIT_VALIDATION"
+            fi
+            if command -v nft >/dev/null 2>&1 && ! nft list tables 2>/dev/null | grep -q 'table inet firewalld'; then
+                log_error "Post-reload check failed: nftables 'table inet firewalld' missing after Docker restart."
+                return "$EXIT_VALIDATION"
+            fi
             if firewall-cmd --get-zones 2>/dev/null | grep -qw "docker"; then
-                log_info "firewalld 'docker' zone active (bind internal containers to 127.0.0.1 or internal Compose networks)."
+                log_info "firewalld 'docker' zone active (note: firewalld does NOT filter wildcard 0.0.0.0 container ports; bind internal services to 127.0.0.1)."
             fi
         elif [[ "$daemon_changed" -eq 1 ]]; then
             log_info "Restarting Docker daemon to apply updated ${daemon_json}..."
@@ -231,7 +288,8 @@ module_13_containers() {
         verify_admin_not_in_docker_group "${ADMIN_USER:-lane}" || return "$EXIT_VALIDATION"
         log_ok "Verified '${ADMIN_USER:-lane}' is not in the root-equivalent 'docker' group."
 
-        audit_docker_published_ports
+        audit_docker_published_ports || return "$EXIT_VALIDATION"
+        log_ok "Verified no unauthorized wildcard Docker container port publications."
 
         # Generate native Docker + Compose V2 Fish completions if Fish is enabled
         if [[ "${ENABLE_FISH_SHELL:-true}" == "true" && -f "${_SCRIPT_ROOT_13}/modules/12-tools.sh" ]]; then

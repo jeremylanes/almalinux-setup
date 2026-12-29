@@ -179,8 +179,11 @@ module_15_validation() {
         local zone="${FIREWALL_DEFAULT_ZONE:-public}"
         local target=""
         target="$(firewall-cmd --permanent --zone="$zone" --get-target 2>/dev/null || echo 'unknown')"
+        local fw_rep="${FIREWALL_AUDIT_REPORT:-/var/log/security/firewall-audit-report.txt}"
         if [[ "$target" == "ACCEPT" ]]; then
             _report_line FAIL "Firewalld active & restrictive" "zone '${zone}' target is ACCEPT"
+        elif [[ -r "$fw_rep" ]] && grep -q '^Compliance Status : INCOMPLETE' "$fw_rep"; then
+            _report_line FAIL "Firewalld active & restrictive" "unreconciled bypasses recorded in ${fw_rep}"
         else
             _report_line OK "Firewalld active & restrictive" "zone=${zone}, target=${target}"
         fi
@@ -363,12 +366,16 @@ module_15_validation() {
     fi
 
     if command -v docker >/dev/null 2>&1 && is_service_active docker; then
-        local pub_warn
-        pub_warn="$(docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep -E '(0\.0\.0\.0|\[::\]|::):([0-9]+)->' | grep -Ev ':(80|443)->' || true)"
-        if [[ -n "$pub_warn" ]]; then
-            _report_line WARN "Docker published ports" "non-80/443 wildcard binding detected; review 'docker ps'"
-        else
-            _report_line OK "Docker published ports" "no unauthorized wildcard container bindings"
+        local _val_root
+        _val_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+        if [[ -f "${_val_root}/modules/13-containers.sh" ]]; then
+            # shellcheck source=./13-containers.sh
+            source "${_val_root}/modules/13-containers.sh"
+            if audit_docker_published_ports >/dev/null 2>&1; then
+                _report_line OK "Docker published ports" "only Traefik (80/443) or loopback/private binds"
+            else
+                _report_line FAIL "Docker published ports" "unauthorized wildcard container port or non-Traefik 80/443 bind detected"
+            fi
         fi
     fi
 

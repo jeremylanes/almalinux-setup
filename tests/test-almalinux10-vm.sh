@@ -23,18 +23,20 @@ source "${SCRIPT_DIR}/lib/logging.sh"
 source "${SCRIPT_DIR}/lib/validation.sh"
 
 POST_REBOOT=0
+REQUIRE_EXTERNAL_VERIFIED=0
 PUBKEY_FILE=""
 SERVER_NAME_ARG="stark"
 
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
         --post-reboot) POST_REBOOT=1; shift ;;
+        --require-external-verified) REQUIRE_EXTERNAL_VERIFIED=1; shift ;;
         --ssh-pubkey-file) PUBKEY_FILE="$2"; shift 2 ;;
         --server-name) SERVER_NAME_ARG="$2"; shift 2 ;;
         --help|-h)
             printf 'Usage:\n'
             printf '  sudo %s --ssh-pubkey-file <path> [--server-name stark]\n' "$0"
-            printf '  sudo %s --post-reboot\n' "$0"
+            printf '  sudo %s --post-reboot [--require-external-verified]\n' "$0"
             exit 0
             ;;
         *)
@@ -126,7 +128,7 @@ verify_live_services_and_network() {
     su - lane -c "sudo -n true" >/dev/null 2>&1 || log_warn "sudo requires password for lane (expected if ADMIN_SUDO_NOPASSWD=false)"
     log_ok "Fish shell, modular conf.d, PATH deduplication, completions, and Bash compatibility verified for lane."
 
-    # Scenario 11: Docker default firewall backend, socket permissions, and published ports audit
+    # Scenario 11: Docker default firewall backend, socket permissions, and strict published ports audit
     if grep -Eq '"firewall-backend"[[:space:]]*:[[:space:]]*"nftables"|"ip6?tables"[[:space:]]*:[[:space:]]*false' /etc/docker/daemon.json; then
         log_error "Docker daemon.json alters default firewall backend or disables iptables!"
         return 1
@@ -135,12 +137,13 @@ verify_live_services_and_network() {
     sock_mode="$(stat -c '%a' /var/run/docker.sock)"
     sock_owner="$(stat -c '%U:%G' /var/run/docker.sock)"
     [[ "$sock_mode" == "660" && "$sock_owner" == "root:docker" ]] || { log_error "Bad docker.sock perms: ${sock_mode} ${sock_owner}"; return 1; }
-    local bad_pub
-    bad_pub="$(docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep -E '(0\.0\.0\.0|\[::\]|::):([0-9]+)->' | grep -Ev ':(80|443)->' || true)"
-    if [[ -n "$bad_pub" ]]; then
-        log_warn "Non-80/443 wildcard Docker port binding detected: ${bad_pub}"
+    # shellcheck source=../modules/13-containers.sh
+    source "${SCRIPT_DIR}/modules/13-containers.sh"
+    if ! audit_docker_published_ports; then
+        log_error "Unauthorized Docker wildcard port publication or non-Traefik 80/443 bind detected!"
+        return 1
     fi
-    log_ok "Docker default firewall backend, socket permissions (660 root:docker), and published ports verified."
+    log_ok "Docker default firewall backend, socket permissions (660 root:docker), and strict Traefik-only port policy verified locally."
 
     # Full live validation report
     "${SCRIPT_DIR}/setup.sh" --report
@@ -149,13 +152,22 @@ verify_live_services_and_network() {
 if [[ "$POST_REBOOT" -eq 1 ]]; then
     log_section "Scenarios 7, 8, 9, 10, 11 & 12: Post-Reboot Persistence, Fish, Docker & External Checks"
     verify_live_services_and_network
-    log_ok "Post-reboot validation PASSED (Scenarios 7, 9, 11, 12)."
-    log_warn "VALIDATION SSH EXTERNE REQUISE — Final manual checks from an EXTERNAL machine (Scenarios 8, 10 & 11):"
-    log_warn "  1. ssh -v lane@<vm-ip>                         (must succeed with pubkey, open Fish shell, check PQ KEX)"
-    log_warn "  2. ssh -o PubkeyAuthentication=no lane@<vm-ip> (must be rejected)"
-    log_warn "  3. ssh root@<vm-ip>                            (must be rejected)"
-    log_warn "  4. nmap -Pn -sT -p 1-65535 <vm-ip>             (confirm ONLY allowed ports are reachable)"
-    log_warn "  5. Test a container bound to 127.0.0.1:8080 and confirm port 8080 is unreachable externally"
+    if [[ ! -f /var/log/security/ssh-external-verified ]]; then
+        log_warn "STATUS: LOCAL_VM_CHECKS_PASSED_EXTERNAL_VALIDATION_PENDING"
+        log_warn "Local checks do NOT prove external SSH login or external network filtering."
+        log_warn "VALIDATION SSH EXTERNE REQUISE — Final manual checks from an EXTERNAL machine:"
+        log_warn "  1. ssh -v lane@<vm-ip>                         (must succeed with pubkey, open Fish shell, check PQ KEX)"
+        log_warn "  2. ssh -o PubkeyAuthentication=no lane@<vm-ip> (must be rejected)"
+        log_warn "  3. ssh root@<vm-ip>                            (must be rejected)"
+        log_warn "  4. nmap -Pn -sT -p 1-65535 <vm-ip>             (confirm ONLY allowed ports are reachable)"
+        log_warn "  5. Test a container bound to 127.0.0.1:8080 and confirm port 8080 is unreachable externally"
+        if [[ "$REQUIRE_EXTERNAL_VERIFIED" -eq 1 ]]; then
+            log_error "--require-external-verified set and /var/log/security/ssh-external-verified is absent."
+            exit 5
+        fi
+    else
+        log_ok "Post-reboot validation PASSED with recorded external SSH verification."
+    fi
     exit 0
 fi
 
