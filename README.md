@@ -46,6 +46,7 @@ Non-negotiable invariants enforced by configuration validation and runtime check
 ```text
 almalinux-setup/
 ├── setup.sh                         # Main CLI orchestrator
+├── install.sh                       # One-shot installer (no git clone required)
 ├── Makefile                         # lint, test, check, dry-run, report, clean
 ├── LICENSE                          # MIT + NO CLAUDE License (MITNC-1.0)
 ├── .gitignore                       # Ignores local.conf, logs, backups, reports
@@ -109,10 +110,42 @@ almalinux-setup/
 
 ## Installation
 
-Copy or clone the repository onto the AlmaLinux 10 server:
+### Option A: One-shot install without `git clone` (Recommended on fresh servers)
+
+Download `install.sh` to a file first (avoiding raw `curl | bash` so the full script is fetched before execution and interactive TTY prompts remain intact), then run it to install `/opt/almalinux-setup` and `/usr/local/sbin/almalinux-setup`:
 
 ```bash
-chmod +x setup.sh modules/*.sh tests/*.sh
+curl -fsSL --proto '=https' --tlsv1.2 \
+  https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \
+  -o /tmp/almalinux-setup-install.sh \
+&& sudo bash /tmp/almalinux-setup-install.sh
+```
+
+You can also install and launch `setup.sh` in a single command by passing `setup.sh` flags after `--`:
+
+```bash
+curl -fsSL --proto '=https' --tlsv1.2 \
+  https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \
+  -o /tmp/almalinux-setup-install.sh \
+&& sudo bash /tmp/almalinux-setup-install.sh -- \
+  --all --server-name stark --ssh-pubkey-file /path/to/lane.pub
+```
+
+For production reproducibility, pin an immutable tag or commit SHA and verify the tarball digest:
+
+```bash
+sudo bash /tmp/almalinux-setup-install.sh \
+  --ref v1.0.0 \
+  --sha256 <64-hex-sha256-of-release-tarball> \
+  -- --all --server-name stark --ssh-pubkey-file /path/to/lane.pub
+```
+
+Once installed, run the tool anywhere via `sudo almalinux-setup ...`.
+
+### Option B: From a local repository copy
+
+```bash
+chmod +x setup.sh install.sh modules/*.sh tests/*.sh
 make lint
 make test
 ```

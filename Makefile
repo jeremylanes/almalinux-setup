@@ -1,7 +1,7 @@
 SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := help
 
-SH_FILES := setup.sh $(wildcard lib/*.sh) $(wildcard modules/*.sh) $(wildcard tests/*.sh)
+SH_FILES := setup.sh install.sh $(wildcard lib/*.sh) $(wildcard modules/*.sh) $(wildcard tests/*.sh)
 
 .PHONY: help lint test test-vm check dry-run report clean
 
