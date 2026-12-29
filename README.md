@@ -8,7 +8,7 @@ Idempotent, auditable, zero-footprint one-shot execution, with pre-change backup
 
 ## Quick Start (One-Shot, Interactive, No Clone)
 
-Run on a fresh AlmaLinux 10 server with **zero parameters** — it prompts interactively when needed (server name, SSH public key, local sudo password for `lane`) and cleans up all temporary files on exit:
+Run on a fresh AlmaLinux 10 server with **zero parameters** — it prompts interactively when needed (server name, admin user, SSH public key) and cleans up all temporary files on exit:
 
 ```bash
 curl -fsSL --proto '=https' --tlsv1.2 \
@@ -91,6 +91,7 @@ Also available: `remove_user`, `revoke_directory_access`, `revoke_sudo_command` 
 
 ## Security Notes & Rollback
 
+- **Passwordless admin sudo (`ADMIN_SUDO_NOPASSWD="true"`)**: enabled by default for passwordless workflows (SSH key with strong passphrase required; all sudo I/O logged to `/var/log/security/sudo.log` and `auditd`). Note that compromising the admin session grants root without a second password; set `ADMIN_SUDO_NOPASSWD="false"` in `config/local.conf` to require a local sudo password.
 - **Docker networking**: published ports (`-p 0.0.0.0:PORT:PORT`) can bypass `firewalld` `INPUT` rules. Bind internal services to `127.0.0.1` or private Compose networks behind Traefik.
 - **Docker privileges**: `lane` is never added to the `docker` group (root-equivalent), and Docker TCP (`2375`/`2376`) is strictly forbidden.
 - **Local logs limit**: local `auditd`/`journald` logs are not tamper-proof against a compromised `root`. Enable `RSYSLOG_REMOTE_ENABLED="true"` in `config/logging.conf` to stream logs over TLS to an independent append-only/WORM collector.
