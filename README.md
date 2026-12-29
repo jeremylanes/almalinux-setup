@@ -90,7 +90,9 @@ almalinux-setup/
 │   └── backup.sh                    # Session backups with manifest-driven rollback
 └── tests/
     ├── test-config.sh               # Syntax, config, validator, redaction, template tests
-    └── test-idempotency.sh          # UUID, backup/rollback, lock, OS gate, dry-run tests
+    ├── test-idempotency.sh          # UUID, backup/rollback, lock, OS gate, dry-run tests
+    ├── test-security.sh             # Firewall allowlist, StrictModes, ERR-trap rollback, audit, Herdr, Docker
+    └── test-almalinux10-vm.sh       # Live 8-scenario validation suite for fresh AlmaLinux 10 VMs
 ```
 
 ---
@@ -212,10 +214,22 @@ grant_directory_access api-deploy /opt/apps/api rwx
 
 - Module `03-users` resolves the admin SSH public key in order: `--ssh-pubkey` -> `--ssh-pubkey-file` -> `ADMIN_SSH_PUBKEY` -> `ADMIN_SSH_PUBKEY_FILE` -> existing `/home/lane/.ssh/authorized_keys`.
 - If no valid key is available, execution stops before disabling root login or password authentication.
-- Module `04-ssh` verifies `lane` exists, belongs to `ssh-users`, and has a valid key in `0600` `authorized_keys`.
+- Module `04-ssh` verifies `lane` exists, belongs to `ssh-users`, has `StrictModes`-compliant ownership and permissions (`/home/lane` non-group/world-writable, `.ssh` `0700`, `authorized_keys` `0600`), verifies the Ed25519 host key, and ensures the configured `SSH_PORT` is permitted by SELinux and `firewalld` before reloading `sshd`.
 - Because OpenSSH parses drop-ins alphabetically and keeps the **first** value for each directive, the drop-in is named `01-almalinux-setup-hardening.conf` so it takes precedence over vendor files such as `40-redhat-crypto-policies.conf` or `50-redhat.conf`.
 - Access control uses `AllowGroups ssh-users` rather than a static `AllowUsers lane`, allowing future authorized users to be onboarded cleanly by adding them to `ssh-users`.
-- Changes are validated with `sshd -t`, verified with `sshd -T`, and applied via `systemctl reload sshd` (keeping active sessions alive).
+- Changes are validated with `sshd -t`, verified with `sshd -T` across all mandatory directives, and applied via `systemctl reload sshd` (keeping active sessions alive).
+- **Mandatory external verification**: `sshd -t` alone does NOT prove external login works. Keep your active admin session open and test from an external workstation:
+
+```bash
+# 1. Must succeed using lane's Ed25519 key (inspect kex: mlkem768x25519-sha256)
+ssh -v -p 22 lane@<server-ip>
+
+# 2. Must be rejected (password auth disabled)
+ssh -o PubkeyAuthentication=no -p 22 lane@<server-ip>
+
+# 3. Must be rejected (root login disabled)
+ssh -p 22 root@<server-ip>
+```
 
 ---
 
@@ -229,10 +243,17 @@ Hardening applied to `/etc/docker/daemon.json`:
 - Never expose TCP port `2375`/`2376`; never automatically add users to the `docker` group.
 - Container workload recommendations: non-root `USER`, `cap_drop: [ALL]`, `read_only: true`, `no-new-privileges:true`, CPU/memory limits, healthchecks, private bridge networks, Docker secrets, and SELinux volume labels (`:Z` private / `:z` shared).
 
-### 2. Docker and `firewalld` / `nftables`
-On AlmaLinux 10, `firewalld` uses `nftables`, and `--direct` rules are deprecated. Published Docker ports (`-p 0.0.0.0:PORT:PORT`) can bypass standard `firewalld` zone input filters because Docker inserts NAT/FORWARD rules.
-- Always bind host-local services to `127.0.0.1` (`127.0.0.1:8000:8000`) or isolate backends on internal Compose networks behind Traefik.
-- Only publish ports `80` and `443` through the reverse proxy.
+### 2. Strict Firewall Allowlist & Docker / `nftables` Interaction
+On AlmaLinux 10, `firewalld` uses `nftables`, and `--direct` rules are deprecated. Module `06-firewall` enforces a strict allowlist:
+- Detects all live and configured SSH ports (`$SSH_CONNECTION`, `ss -tlpn`, `sshd -T`, `SSH_PORT`) before touching rules so active sessions cannot be severed.
+- Backs up `/etc/firewalld/firewalld.conf`, `/etc/firewalld/zones/*.xml`, `firewall-cmd --list-all-zones`, and `nft list ruleset` before applying changes.
+- Enforces a restrictive zone target (`FIREWALL_ZONE_TARGET="default"` or `"DROP"`, never `ACCEPT`), removes all pre-existing unauthorized services, ports, forward-ports, and protocols, reloads `firewalld`, verifies permanent/runtime parity, and checks `nft list tables` and `ss -tulpnH`.
+- Published Docker ports (`-p 0.0.0.0:PORT:PORT`) can still bypass `firewalld` `INPUT` rules because Docker inserts netfilter NAT/FORWARD rules. Always bind internal services to `127.0.0.1` (`127.0.0.1:8000:8000`) or isolate backends on internal Compose networks behind Traefik.
+- Verify external exposure from an outside machine:
+
+```bash
+nmap -Pn -sT -p 1-65535 <server-ip>
+```
 
 ### 3. Post-Quantum Cryptography (PQC)
 AlmaLinux 10 ships OpenSSH 9.9 and modern OpenSSL (3.2/3.5+ across 10.x minor releases) with `crypto-policies` (`DEFAULT`) already prioritizing hybrid post-quantum key exchange (`mlkem768x25519-sha256`, NIST FIPS 203 ML-KEM-768 + X25519).
@@ -261,9 +282,10 @@ AlmaLinux 10 retains the DNF4 `dnf-automatic` package and `/etc/dnf/automatic.co
 
 ## Logging, Audit & Tamper-Resistance Limits
 
-- Native `/var/log/audit/` (`auditd`) and `/var/log/journal/` (`systemd-journald`) remain in their default system paths.
+- Native `/var/log/audit/` (`auditd`) and `/var/log/journal/` (`systemd-journald`) remain in their default system paths. `journald` sets `ForwardToSyslog=no` because AlmaLinux 10 `rsyslog` reads journald natively via `imjournal`.
 - Custom logical directories `/var/log/{security,applications,system}` hold `auth.log`, `sudo.log`, `almalinux-setup.log`, and `crypto-report.txt`.
-- **Important limitation**: Local logs (even with `auditd` and `AUDIT_IMMUTABLE_RULES=true`) are **not** tamper-proof against a compromised `root` account or full disk exhaustion. For production assurance, enable TLS remote forwarding (`RSYSLOG_REMOTE_ENABLED="true"` in `config/logging.conf`, modeled on `templates/rsyslog-remote-tls.conf.example`) to an independent collector with append-only / WORM storage.
+- Audit rules avoid noisy `/var/lib/docker/` watches, filter out absent paths so `augenrules --load` never fails before Docker is installed, and refresh automatically after `13-containers` installs Docker CE.
+- **Important limitation**: Local logs (even with `auditd` and `AUDIT_IMMUTABLE_RULES=true`) are **not** tamper-proof against a compromised `root` account or full disk exhaustion. For production assurance, enable TLS remote forwarding (`RSYSLOG_REMOTE_ENABLED="true"` in `config/logging.conf`), which validates certificate paths, deploys `/etc/rsyslog.d/90-almalinux-setup-remote-tls.conf` (validated with `rsyslogd -N1`), and enables the SELinux-compliant `/etc/audit/plugins.d/syslog.conf` (`audisp-syslog`) plugin to stream audit events to an independent collector with append-only / WORM storage.
 
 ---
 
@@ -307,10 +329,19 @@ make lint
 make test
 ```
 
-- `tests/test-config.sh`: verifies `bash -n` syntax on all scripts, static config injection rejection, security invariant enforcement (`SELINUX_MODE`, `CRYPTO_POLICY`, `ADMIN_USER`, `DOCKER_AUTO_ADD_USERS`, `SSH_PORT`), hostname/username/SSH pubkey/sudo GTFOBins validators, secret redaction, template rendering completeness (including `jq empty` JSON check), and CLI options.
-- `tests/test-idempotency.sh`: verifies AlmaLinux 10 OS version gating, UUID preservation across re-runs, backup + double-write + full rollback (restoring originals byte-for-byte and deleting newly created files), validator-gated atomic write failure safety, `flock` concurrency locking, and `--dry-run` simulation on mocked AlmaLinux 10 `os-release`.
+- `tests/test-config.sh`: verifies `bash -n` syntax on all scripts, static config injection rejection, security invariant enforcement (`SELINUX_MODE`, `CRYPTO_POLICY`, `ADMIN_USER`, `DOCKER_AUTO_ADD_USERS`, `SSH_PORT`, `FIREWALL_ZONE_TARGET`, `SERVER_DOMAIN`), hostname/username/SSH pubkey/sudo GTFOBins validators, secret redaction, template rendering completeness (including `jq empty` JSON check), and CLI options.
+- `tests/test-idempotency.sh`: verifies AlmaLinux 10 OS version gating, UUID preservation across re-runs, backup + double-write + full rollback, validator-gated atomic write failure safety, `flock` concurrency locking, and `--dry-run` simulation on mocked AlmaLinux 10 `os-release`.
+- `tests/test-security.sh`: verifies strict firewall allowlist removal (mocked `firewall-cmd`), live SSH port detection, `StrictModes` permission checks, full `sshd -T` verification, non-interactive refusal of unconfirmed destructive prompts, real `ERR`-trap automatic rollback on simulated module failure, conditional auditd path filtering, Herdr URL/SHA-256 rejection, Docker TCP socket rejection, FQDN identity handling, and exact sudo revocation.
+- `tests/test-almalinux10-vm.sh`: live 8-scenario validation script for a fresh AlmaLinux 10 VM/VPS:
 
-Full live validation (packages, `firewalld`, `SELinux`, `fail2ban`, `auditd`, `dnf-automatic`, `Docker CE`, `Herdr` install, `sshd -t/-T`) must be executed on a clean AlmaLinux 10 VM or VPS via `sudo ./setup.sh --all` followed by `sudo ./setup.sh --report`.
+```bash
+# Phase A (scenarios 1-6: dry-run, full install, idempotent re-run, single module, failure+rollback, live check)
+sudo ./tests/test-almalinux10-vm.sh --ssh-pubkey-file /path/to/lane.pub --server-name stark
+
+# Phase B (scenarios 7-8: reboot persistence and full live validation)
+sudo reboot
+sudo ./tests/test-almalinux10-vm.sh --post-reboot
+```
 
 ---
 

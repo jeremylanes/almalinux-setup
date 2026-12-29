@@ -7,6 +7,37 @@ set -Eeuo pipefail
 
 _SCRIPT_ROOT_12="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Pure validator for Herdr download origin & SHA-256 checksum (exported for tests).
+validate_herdr_release_metadata() {
+    local bin_url="$1"
+    local expected_sha="${2,,}"
+
+    if [[ ! "$bin_url" =~ ^https://github\.com/herdrdev/herdr/releases/download/ ]]; then
+        log_error "Rejected unexpected Herdr download URL: ${bin_url}"
+        return 1
+    fi
+    if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        log_error "Missing or invalid SHA-256 checksum ('${expected_sha}'). Refusing unverified binary."
+        return 1
+    fi
+    return 0
+}
+
+# Verify a downloaded binary against an expected SHA-256 digest (exported for tests).
+verify_binary_sha256() {
+    local file_path="$1"
+    local expected_sha="${2,,}"
+    if [[ ! -f "$file_path" ]]; then
+        log_error "Cannot verify SHA-256: file missing (${file_path})."
+        return 1
+    fi
+    if ! printf '%s  %s\n' "$expected_sha" "$file_path" | sha256sum -c - >/dev/null 2>&1; then
+        log_error "SHA-256 verification FAILED for ${file_path}!"
+        return 1
+    fi
+    return 0
+}
+
 _install_herdr() {
     if [[ "${HERDR_INSTALL:-true}" != "true" ]]; then
         log_info "Herdr installation disabled (HERDR_INSTALL=false)."
@@ -24,18 +55,28 @@ _install_herdr() {
         x86_64|amd64) platform_key="linux-x86_64" ;;
         aarch64|arm64) platform_key="linux-aarch64" ;;
         *)
-            log_warn "Herdr does not provide a release binary for architecture '${raw_arch}'."
-            return 0
+            log_warn "Herdr does not provide a prebuilt release binary for architecture '${raw_arch}'."
+            if [[ "${HERDR_OPTIONAL:-false}" == "true" ]]; then
+                return 0
+            fi
+            return "$EXIT_PREREQ"
             ;;
     esac
 
-    if [[ -x "$target_bin" && "$req_version" == "latest" ]]; then
-        log_ok "Herdr already installed at ${target_bin} ($("$target_bin" --version 2>/dev/null || echo 'version unknown'))."
-        return 0
+    if [[ -x "$target_bin" ]]; then
+        local current_ver
+        current_ver="$("$target_bin" --version 2>/dev/null || echo 'unknown')"
+        if [[ "$req_version" == "latest" ]]; then
+            log_ok "Herdr already installed at ${target_bin} (${current_ver})."
+            return 0
+        elif [[ "$current_ver" == *"$req_version"* ]]; then
+            log_ok "Herdr ${req_version} already installed at ${target_bin} (${current_ver})."
+            return 0
+        fi
     fi
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        log_dryrun "Would fetch ${manifest_url}, verify SHA-256 for ${platform_key}, and install ${target_bin}."
+        log_dryrun "Would fetch ${manifest_url}, verify SHA-256 for ${platform_key}, test shared libraries and --version, and install ${target_bin}."
         return 0
     fi
 
@@ -44,26 +85,36 @@ _install_herdr() {
         return "$EXIT_PREREQ"
     }
 
-    log_info "Fetching official Herdr release manifest from ${manifest_url}..."
     local tmp_dir
     tmp_dir="$(mktemp -d)"
     register_temp_path "$tmp_dir"
     local manifest_file="${tmp_dir}/latest.json"
 
-    if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 --max-time 30 -o "$manifest_file" "$manifest_url"; then
-        log_error "Failed to fetch Herdr manifest from ${manifest_url}."
-        return 1
-    fi
-
-    local resolved_ver bin_url expected_sha
-    if [[ "$req_version" == "latest" ]]; then
-        resolved_ver="$(jq -r '.version // empty' "$manifest_file")"
-        bin_url="$(jq -r --arg k "$platform_key" '.assets[$k] // empty' "$manifest_file")"
-        expected_sha="$(jq -r --arg k "$platform_key" '.sha256[$k] // empty' "$manifest_file")"
+    local resolved_ver="" bin_url="" expected_sha=""
+    log_info "Fetching official Herdr release manifest from ${manifest_url}..."
+    if curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 --max-time 30 -o "$manifest_file" "$manifest_url"; then
+        if [[ "$req_version" == "latest" ]]; then
+            resolved_ver="$(jq -r '.version // empty' "$manifest_file")"
+            bin_url="$(jq -r --arg k "$platform_key" '.assets[$k] // empty' "$manifest_file")"
+            expected_sha="$(jq -r --arg k "$platform_key" '.sha256[$k] // empty' "$manifest_file")"
+        else
+            resolved_ver="$req_version"
+            bin_url="$(jq -r --arg v "$req_version" --arg k "$platform_key" '.releases[$v].assets[$k] // empty' "$manifest_file")"
+            expected_sha="$(jq -r --arg v "$req_version" --arg k "$platform_key" '.releases[$v].sha256[$k] // empty' "$manifest_file")"
+        fi
     else
-        resolved_ver="$req_version"
-        bin_url="$(jq -r --arg v "$req_version" --arg k "$platform_key" '.releases[$v].assets[$k] // empty' "$manifest_file")"
-        expected_sha="$(jq -r --arg v "$req_version" --arg k "$platform_key" '.releases[$v].sha256[$k] // empty' "$manifest_file")"
+        log_warn "Official Herdr manifest (${manifest_url}) is currently unreachable."
+        # Direct GitHub fallback ONLY when both version and SHA-256 are explicitly pinned
+        if [[ "$req_version" != "latest" && -n "${HERDR_SHA256:-}" ]]; then
+            resolved_ver="$req_version"
+            bin_url="https://github.com/herdrdev/herdr/releases/download/v${req_version#v}/herdr-${platform_key}"
+            expected_sha="${HERDR_SHA256}"
+            log_info "Using pinned GitHub release fallback: ${bin_url}"
+        else
+            log_error "Cannot safely verify Herdr without manifest or pinned HERDR_VERSION + HERDR_SHA256. Never installing unverified binary."
+            [[ "${HERDR_OPTIONAL:-false}" == "true" ]] && return 0
+            return "$EXIT_PREREQ"
+        fi
     fi
 
     if [[ -n "${HERDR_SHA256:-}" ]]; then
@@ -72,13 +123,8 @@ _install_herdr() {
         expected_sha="${expected_sha,,}"
     fi
 
-    # Strict URL origin and SHA-256 format validation (zero curl | bash)
-    if [[ ! "$bin_url" =~ ^https://github\.com/herdrdev/herdr/releases/download/ ]]; then
-        log_error "Rejected unexpected Herdr download URL: ${bin_url}"
-        return "$EXIT_VALIDATION"
-    fi
-    if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
-        log_error "Missing or invalid SHA-256 checksum for Herdr ${resolved_ver} (${platform_key}). Refusing unverified binary."
+    if ! validate_herdr_release_metadata "$bin_url" "$expected_sha"; then
+        [[ "${HERDR_OPTIONAL:-false}" == "true" ]] && return 0
         return "$EXIT_VALIDATION"
     fi
 
@@ -86,18 +132,33 @@ _install_herdr() {
     log_info "Downloading Herdr v${resolved_ver} (${platform_key})..."
     if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 -o "$bin_file" "$bin_url"; then
         log_error "Failed to download Herdr binary from ${bin_url}."
+        [[ "${HERDR_OPTIONAL:-false}" == "true" ]] && return 0
         return 1
     fi
 
-    if ! printf '%s  %s\n' "$expected_sha" "$bin_file" | sha256sum -c - >/dev/null 2>&1; then
-        log_error "SHA-256 verification FAILED for Herdr binary! Aborting installation."
+    if ! verify_binary_sha256 "$bin_file" "$expected_sha"; then
         return "$EXIT_VALIDATION"
     fi
     log_ok "SHA-256 checksum verified for Herdr v${resolved_ver} (${platform_key})."
 
     chmod 0755 "$bin_file"
+
+    # Check shared library / glibc compatibility before running
+    if command -v ldd >/dev/null 2>&1; then
+        local missing_libs
+        missing_libs="$(ldd "$bin_file" 2>&1 | grep -E 'not found|version .* not found' || true)"
+        if [[ -n "$missing_libs" ]]; then
+            log_error "Herdr binary has incompatible or missing shared libraries on this host:"
+            log_error "${missing_libs}"
+            log_error "Build Herdr from official source release tarball (https://github.com/herdrdev/herdr/releases) using Cargo."
+            [[ "${HERDR_OPTIONAL:-false}" == "true" ]] && return 0
+            return "$EXIT_PREREQ"
+        fi
+    fi
+
     if ! "$bin_file" --version >/dev/null 2>&1; then
         log_error "Downloaded Herdr binary failed execution check (--version)."
+        [[ "${HERDR_OPTIONAL:-false}" == "true" ]] && return 0
         return "$EXIT_VALIDATION"
     fi
 
@@ -158,7 +219,10 @@ module_12_tools() {
     fi
 
     if [[ "${#unavailable[@]}" -gt 0 ]]; then
-        log_warn "Packages not found in currently enabled repositories (verify EPEL 10/CRB): ${unavailable[*]}"
+        log_error "Requested packages not found in enabled repositories (verify EPEL 10 and CRB): ${unavailable[*]}"
+        if [[ "${TOOLS_ALLOW_MISSING:-false}" != "true" && "$DRY_RUN" -eq 0 ]]; then
+            return "$EXIT_PREREQ"
+        fi
     fi
 
     _install_herdr

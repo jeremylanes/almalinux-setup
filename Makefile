@@ -3,7 +3,7 @@ SHELL := /usr/bin/env bash
 
 SH_FILES := setup.sh $(wildcard lib/*.sh) $(wildcard modules/*.sh) $(wildcard tests/*.sh)
 
-.PHONY: help lint test check dry-run report clean
+.PHONY: help lint test test-vm check dry-run report clean
 
 help: ## Show available make targets
 	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z0-9_-]+:.*##/ { printf "  %-14s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -22,9 +22,16 @@ lint: ## Run bash syntax checks (and shellcheck if installed)
 	@bash -n templates/profile-aliases.sh
 	@echo "Lint checks passed."
 
-test: ## Run automated configuration and idempotency tests
+test: ## Run automated configuration, idempotency, and security tests
 	@bash tests/test-config.sh
 	@bash tests/test-idempotency.sh
+	@bash tests/test-security.sh
+
+test-vm: ## Show command to run live 8-scenario test suite on AlmaLinux 10 VM
+	@echo "Run on a fresh AlmaLinux 10 test VM:"
+	@echo "  sudo ./tests/test-almalinux10-vm.sh --ssh-pubkey-file /path/to/lane.pub --server-name stark"
+	@echo "  sudo reboot"
+	@echo "  sudo ./tests/test-almalinux10-vm.sh --post-reboot"
 
 check: ## Run read-only system audit on AlmaLinux 10 host
 	@sudo ./setup.sh --check

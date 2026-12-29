@@ -14,7 +14,11 @@ _module_01_enable_repos() {
                 log_dryrun "Would enable CRB repository (dnf config-manager --set-enabled crb)."
             else
                 log_info "Enabling CRB repository..."
-                dnf config-manager --set-enabled crb || log_warn "Could not enable CRB repository automatically."
+                if ! dnf config-manager --set-enabled crb; then
+                    log_error "Failed to enable CRB repository (required for EPEL 10 dependencies)."
+                    return "$EXIT_PREREQ"
+                fi
+                log_ok "CRB repository enabled."
             fi
         fi
     fi
@@ -46,8 +50,11 @@ _module_01_configure_chrony() {
 
     if [[ "$DRY_RUN" -eq 0 ]] && command -v chronyc >/dev/null 2>&1; then
         log_info "Verifying time synchronization with chronyc..."
-        chronyc tracking 2>/dev/null | sed 's/^/  /' || log_warn "chronyc tracking not yet ready."
-        chronyc sources -v 2>/dev/null | head -n 12 | sed 's/^/  /' || true
+        if chronyc tracking 2>/dev/null | sed 's/^/  /'; then
+            chronyc sources -v 2>/dev/null | head -n 12 | sed 's/^/  /' || true
+        else
+            log_warn "chronyc tracking not yet synchronized (normal briefly after boot)."
+        fi
     fi
 }
 

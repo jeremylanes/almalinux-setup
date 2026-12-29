@@ -21,6 +21,7 @@ _filter_supported_algorithms() {
 
     local result=()
     local alg
+    local _pref_arr=()
     IFS=',' read -r -a _pref_arr <<<"$preferred_csv"
     for alg in "${_pref_arr[@]}"; do
         alg="${alg#"${alg%%[![:space:]]*}"}"
@@ -33,6 +34,68 @@ _filter_supported_algorithms() {
 
     local IFS=','
     printf '%s' "${result[*]}"
+}
+
+# Verify StrictModes-compatible ownership and permissions on a user's home,
+# .ssh directory, and authorized_keys file. Exported for unit testing.
+verify_ssh_key_permissions() {
+    local admin_user="$1"
+    local home_dir="${2:-/home/${admin_user}}"
+    local ssh_dir="${home_dir}/.ssh"
+    local auth_keys="${ssh_dir}/authorized_keys"
+
+    if [[ ! -d "$home_dir" ]]; then
+        log_error "LOCKOUT PREVENTION: Home directory missing: ${home_dir}"
+        return 1
+    fi
+
+    local home_perm
+    home_perm="$(stat -c '%a' "$home_dir")"
+    if (( (8#${home_perm} & 8#022) != 0 )); then
+        log_error "LOCKOUT PREVENTION: ${home_dir} has group/world write permission (mode=${home_perm}), which breaks OpenSSH StrictModes."
+        return 1
+    fi
+
+    if [[ ! -d "$ssh_dir" ]]; then
+        log_error "LOCKOUT PREVENTION: SSH directory missing: ${ssh_dir}"
+        return 1
+    fi
+    local ssh_perm
+    ssh_perm="$(stat -c '%a' "$ssh_dir")"
+    if [[ "$ssh_perm" != "700" ]]; then
+        log_error "LOCKOUT PREVENTION: ${ssh_dir} mode is ${ssh_perm}, expected 700."
+        return 1
+    fi
+
+    if [[ ! -s "$auth_keys" ]]; then
+        log_error "LOCKOUT PREVENTION: No SSH public keys found in ${auth_keys}."
+        return 1
+    fi
+    local ak_perm
+    ak_perm="$(stat -c '%a' "$auth_keys")"
+    if [[ "$ak_perm" != "600" ]]; then
+        log_error "LOCKOUT PREVENTION: ${auth_keys} mode is ${ak_perm}, expected 600."
+        return 1
+    fi
+
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        local ssh_owner ak_owner
+        ssh_owner="$(stat -c '%U' "$ssh_dir")"
+        ak_owner="$(stat -c '%U' "$auth_keys")"
+        if [[ "$ssh_owner" != "$admin_user" || "$ak_owner" != "$admin_user" ]]; then
+            log_error "LOCKOUT PREVENTION: ${ssh_dir} (${ssh_owner}) and ${auth_keys} (${ak_owner}) must be owned by '${admin_user}'."
+            return 1
+        fi
+    fi
+
+    local first_key
+    first_key="$(tr -d '\r' <"$auth_keys" | grep -vE '^[[:space:]]*(#|$)' | head -n 1 || true)"
+    if [[ -z "$first_key" ]] || ! validate_ssh_pubkey "$first_key"; then
+        log_error "LOCKOUT PREVENTION: No valid OpenSSH public key found in ${auth_keys}."
+        return 1
+    fi
+
+    return 0
 }
 
 _pre_lockout_gate() {
@@ -49,20 +112,100 @@ _pre_lockout_gate() {
         return 1
     fi
 
-    local auth_keys="/home/${admin_user}/.ssh/authorized_keys"
-    if [[ ! -s "$auth_keys" ]]; then
-        log_error "LOCKOUT PREVENTION: No SSH public keys found in ${auth_keys}."
+    verify_ssh_key_permissions "$admin_user" "/home/${admin_user}" || return 1
+
+    # Verify sshd_config includes drop-in directory and warn about 00-* precedence collisions
+    if [[ -f /etc/ssh/sshd_config ]]; then
+        if ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
+            log_error "LOCKOUT PREVENTION: /etc/ssh/sshd_config does not include /etc/ssh/sshd_config.d/*.conf."
+            return 1
+        fi
+    fi
+
+    local f
+    for f in /etc/ssh/sshd_config.d/00-*.conf; do
+        [[ -e "$f" ]] || continue
+        log_warn "Earlier SSH drop-in detected (${f}): OpenSSH first-match-wins means directives in 00-*.conf override 01-almalinux-setup-hardening.conf."
+    done
+
+    # Ensure Ed25519 host key exists with strict permissions
+    if [[ ! -f /etc/ssh/ssh_host_ed25519_key ]]; then
+        log_info "Generating missing SSH Ed25519 host key..."
+        ssh-keygen -q -t ed25519 -N "" -f /etc/ssh/ssh_host_ed25519_key
+    fi
+    chmod 0600 /etc/ssh/ssh_host_ed25519_key
+    chown root:root /etc/ssh/ssh_host_ed25519_key
+
+    log_ok "Anti-lockout verification passed for '${admin_user}' (group=${ssh_group}, StrictModes OK)."
+}
+
+# Ensure custom SSH port is permitted by SELinux and firewalld BEFORE reloading sshd.
+_ensure_ssh_port_reachable() {
+    local ssh_port="$1"
+
+    if [[ "$ssh_port" != "22" ]] && command -v semanage >/dev/null 2>&1; then
+        if ! semanage port -l | awk '$1=="ssh_port_t" && $2=="tcp" {print}' | grep -qw "$ssh_port"; then
+            log_info "Registering custom SSH port ${ssh_port}/tcp in SELinux (ssh_port_t)..."
+            semanage port -a -t ssh_port_t -p tcp "$ssh_port" || semanage port -m -t ssh_port_t -p tcp "$ssh_port"
+        fi
+    fi
+
+    if is_service_active firewalld && command -v firewall-cmd >/dev/null 2>&1; then
+        local zone="${FIREWALL_DEFAULT_ZONE:-public}"
+        if [[ "$ssh_port" == "22" ]]; then
+            if ! firewall-cmd --zone="$zone" --query-service=ssh >/dev/null 2>&1 \
+                && ! firewall-cmd --zone="$zone" --query-port=22/tcp >/dev/null 2>&1; then
+                log_info "Opening ssh (22/tcp) in firewalld zone '${zone}' before sshd reload..."
+                firewall-cmd --permanent --zone="$zone" --add-service=ssh >/dev/null
+                firewall-cmd --reload >/dev/null
+            fi
+        else
+            if ! firewall-cmd --zone="$zone" --query-port="${ssh_port}/tcp" >/dev/null 2>&1; then
+                log_info "Opening custom SSH port ${ssh_port}/tcp in firewalld zone '${zone}' before sshd reload..."
+                firewall-cmd --permanent --zone="$zone" --add-port="${ssh_port}/tcp" >/dev/null
+                firewall-cmd --reload >/dev/null
+            fi
+        fi
+        log_ok "Verified firewalld permits SSH port ${ssh_port}/tcp before sshd reload."
+    fi
+}
+
+# Verify all mandatory effective directives reported by sshd -T.
+verify_sshd_effective_config() {
+    local eff="$1"
+    local expected_port="$2"
+    local expected_max_tries="$3"
+    local expected_grace="$4"
+    local expected_group="$5"
+
+    local check_pairs=(
+        "port ${expected_port}"
+        "permitrootlogin no"
+        "passwordauthentication no"
+        "kbdinteractiveauthentication no"
+        "permitemptypasswords no"
+        "pubkeyauthentication yes"
+        "authenticationmethods publickey"
+        "x11forwarding no"
+        "permituserenvironment no"
+        "maxauthtries ${expected_max_tries}"
+        "logingracetime ${expected_grace}"
+    )
+
+    local expected
+    for expected in "${check_pairs[@]}"; do
+        if ! printf '%s\n' "$eff" | grep -Fxq "$expected"; then
+            log_error "Effective sshd -T mismatch! Expected '${expected}'."
+            return 1
+        fi
+    done
+
+    if ! printf '%s\n' "$eff" | grep -Eq "^allowgroups .*\b${expected_group}\b"; then
+        log_error "Effective sshd -T mismatch! Expected allowgroups to contain '${expected_group}'."
         return 1
     fi
 
-    local first_key
-    first_key="$(tr -d '\r' <"$auth_keys" | grep -vE '^[[:space:]]*(#|$)' | head -n 1 || true)"
-    if [[ -z "$first_key" ]] || ! validate_ssh_pubkey "$first_key"; then
-        log_error "LOCKOUT PREVENTION: No valid OpenSSH public key found in ${auth_keys}."
-        return 1
-    fi
-
-    log_ok "Anti-lockout verification passed for '${admin_user}' (group=${ssh_group})."
+    return 0
 }
 
 module_04_ssh() {
@@ -73,7 +216,7 @@ module_04_ssh() {
     if [[ "$DRY_RUN" -eq 0 ]]; then
         _pre_lockout_gate || return "$EXIT_VALIDATION"
     else
-        log_dryrun "Would run anti-lockout verification for '${ADMIN_USER:-lane}'."
+        log_dryrun "Would run anti-lockout verification (StrictModes, key, group, host key) for '${ADMIN_USER:-lane}'."
     fi
 
     # Build verified algorithm lists from live OpenSSH capabilities
@@ -94,7 +237,7 @@ module_04_ssh() {
         has_pqc_kex=1
         log_ok "Hybrid post-quantum SSH KEX available: ${kex_list%%,*}"
     else
-        log_warn "No hybrid post-quantum SSH KEX detected on this OpenSSH version."
+        log_warn "No hybrid post-quantum SSH KEX detected on this OpenSSH version; using classical curve25519-sha256."
         if [[ "${SSH_REQUIRE_PQC_KEX:-false}" == "true" ]]; then
             log_error "SSH_REQUIRE_PQC_KEX=true: refusing to fall back silently to classical KEX."
             return "$EXIT_VALIDATION"
@@ -111,15 +254,7 @@ module_04_ssh() {
         allow_users_directive="AllowUsers ${SSH_EXTRA_ALLOW_USERS}"
     fi
 
-    # Check if SELinux label needed for non-standard SSH port
     local ssh_port="${SSH_PORT:-22}"
-    if [[ "$ssh_port" != "22" && "$DRY_RUN" -eq 0 ]] && command -v semanage >/dev/null 2>&1; then
-        if ! semanage port -l | awk '$1=="ssh_port_t" && $2=="tcp" {print}' | grep -qw "$ssh_port"; then
-            log_info "Registering custom SSH port ${ssh_port}/tcp in SELinux (ssh_port_t)..."
-            semanage port -a -t ssh_port_t -p tcp "$ssh_port" || semanage port -m -t ssh_port_t -p tcp "$ssh_port"
-        fi
-    fi
-
     local dropin="${SSH_DROPIN_FILE:-/etc/ssh/sshd_config.d/01-almalinux-setup-hardening.conf}"
     local tmp_ssh
     tmp_ssh="$(mktemp)"
@@ -144,10 +279,12 @@ module_04_ssh() {
         "SSH_PUBKEY_ALGORITHMS=${hostkey_list}"
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        log_dryrun "Would install ${dropin}, validate with 'sshd -t', verify with 'sshd -T', and reload sshd."
+        log_dryrun "Would ensure port ${ssh_port}/tcp is permitted, install ${dropin}, validate with 'sshd -t' and 'sshd -T', and reload sshd."
         rm -f "$tmp_ssh"
         return 0
     fi
+
+    _ensure_ssh_port_reachable "$ssh_port"
 
     # Install with backup and verify full sshd config via sshd -t; rollback on failure
     write_file_atomic "$tmp_ssh" "$dropin" 0600 root:root
@@ -160,30 +297,26 @@ module_04_ssh() {
     fi
     log_ok "sshd -t syntax validation passed."
 
-    # Verify effective runtime directives via sshd -T
+    # Verify all effective runtime directives via sshd -T
     local eff
     eff="$(sshd -T 2>/dev/null)"
-    local check_pairs=(
-        "permitrootlogin no"
-        "passwordauthentication no"
-        "kbdinteractiveauthentication no"
-        "permitemptypasswords no"
-        "pubkeyauthentication yes"
-        "x11forwarding no"
-        "permituserenvironment no"
-    )
-    local expected
-    for expected in "${check_pairs[@]}"; do
-        if ! printf '%s\n' "$eff" | grep -Fxq "$expected"; then
-            log_error "Effective sshd -T mismatch! Expected '${expected}'. Rolling back ${dropin}."
-            rollback_file "$dropin" || true
-            return "$EXIT_VALIDATION"
-        fi
-    done
-    log_ok "Effective sshd -T security directives verified (pqc_kex=${has_pqc_kex})."
+    if ! verify_sshd_effective_config "$eff" "$ssh_port" "${SSH_MAX_AUTH_TRIES}" "${SSH_LOGIN_GRACE_TIME}" "${SSH_ALLOW_GROUP:-ssh-users}"; then
+        log_error "Effective sshd -T verification failed. Rolling back ${dropin}."
+        rollback_file "$dropin" || true
+        return "$EXIT_VALIDATION"
+    fi
+    log_ok "Effective sshd -T directives verified (port=${ssh_port}, pqc_kex=${has_pqc_kex})."
 
     # Reload sshd without terminating active sessions
-    reload_or_restart_service sshd
+    if [[ "${LAST_WRITE_CHANGED:-1}" -eq 1 ]] || ! is_service_active sshd; then
+        reload_or_restart_service sshd
+    else
+        log_ok "sshd configuration unchanged and service already active."
+    fi
+
+    log_warn "MANDATORY INDEPENDENT SSH TEST: Keep this session open and verify a NEW connection from an external machine:"
+    log_warn "  ssh -v -p ${ssh_port} ${ADMIN_USER:-lane}@<server-ip>"
+    log_warn "Do NOT consider SSH hardening validated until an external login succeeds and root/password login is refused."
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

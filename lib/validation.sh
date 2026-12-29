@@ -120,6 +120,14 @@ validate_hostname() {
     [[ "$host" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
 }
 
+validate_fqdn() {
+    local domain="$1"
+    if [[ -z "$domain" || "${#domain}" -gt 253 ]]; then
+        return 1
+    fi
+    [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$ ]]
+}
+
 validate_path_safe() {
     local path="$1"
     if [[ -z "$path" ]]; then
@@ -154,6 +162,10 @@ validate_ssh_pubkey() {
     if command -v ssh-keygen >/dev/null 2>&1; then
         local tmp_key
         tmp_key="$(mktemp)"
+        if declare -f register_temp_path >/dev/null 2>&1; then
+            register_temp_path "$tmp_key"
+        fi
+        chmod 0600 "$tmp_key"
         printf '%s\n' "$key" >"$tmp_key"
         if ! ssh-keygen -lf "$tmp_key" >/dev/null 2>&1; then
             rm -f "$tmp_key"
@@ -246,8 +258,36 @@ validate_all_configs() {
         errors=1
     fi
 
+    if [[ -n "${SERVER_DOMAIN:-}" ]] && ! validate_fqdn "${SERVER_DOMAIN}"; then
+        log_error "Invalid SERVER_DOMAIN '${SERVER_DOMAIN}'. Must be a valid lowercase DNS domain."
+        errors=1
+    fi
+
     if ! validate_bool "${ADMIN_SUDO_NOPASSWD:-}"; then
         log_error "ADMIN_SUDO_NOPASSWD must be 'true' or 'false'."
+        errors=1
+    fi
+
+    if ! validate_bool "${HERDR_OPTIONAL:-false}"; then
+        log_error "HERDR_OPTIONAL must be 'true' or 'false'."
+        errors=1
+    fi
+
+    if ! validate_bool "${TOOLS_ALLOW_MISSING:-false}"; then
+        log_error "TOOLS_ALLOW_MISSING must be 'true' or 'false'."
+        errors=1
+    fi
+
+    case "${FIREWALL_ZONE_TARGET:-default}" in
+        default|DROP) ;;
+        *)
+            log_error "Invalid FIREWALL_ZONE_TARGET '${FIREWALL_ZONE_TARGET:-}'. Allowed: default, DROP."
+            errors=1
+            ;;
+    esac
+
+    if ! validate_bool "${FIREWALL_ALLOW_DHCPV6:-false}"; then
+        log_error "FIREWALL_ALLOW_DHCPV6 must be 'true' or 'false'."
         errors=1
     fi
 

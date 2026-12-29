@@ -21,7 +21,7 @@ _build_arch_syscall_rules() {
 -a always,exit -F arch=b64 -S chown,fchown,fchownat,lchown -F auid>=1000 -F auid!=unset -k perm_mod
 -a always,exit -F arch=b64 -S setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,fremovexattr -F auid>=1000 -F auid!=unset -k perm_mod
 -a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k kernel_modules
--a always,exit -F arch=b64 -S execve -C uid!=euid -F euid=0 -k priv_exec
+-a always,exit -F arch=b64 -S execve -C uid!=euid -F euid=0 -F auid>=1000 -F auid!=unset -k priv_exec
 -a always,exit -F arch=b64 -S sethostname,setdomainname -k network_modifications
 EOF
 )"
@@ -33,7 +33,7 @@ EOF
 -a always,exit -F arch=b64 -S fchown,fchownat -F auid>=1000 -F auid!=unset -k perm_mod
 -a always,exit -F arch=b64 -S setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,fremovexattr -F auid>=1000 -F auid!=unset -k perm_mod
 -a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k kernel_modules
--a always,exit -F arch=b64 -S execve -C uid!=euid -F euid=0 -k priv_exec
+-a always,exit -F arch=b64 -S execve -C uid!=euid -F euid=0 -F auid>=1000 -F auid!=unset -k priv_exec
 -a always,exit -F arch=b64 -S sethostname,setdomainname -k network_modifications
 EOF
 )"
@@ -44,6 +44,64 @@ EOF
     esac
 
     printf '%s' "$rules"
+}
+
+# Build execution audit rules for sensitive administrative binaries that actually exist.
+_build_privileged_cmd_rules() {
+    local candidates=(
+        /usr/bin/sudo
+        /usr/bin/su
+        /usr/bin/passwd
+        /usr/sbin/useradd
+        /usr/sbin/usermod
+        /usr/sbin/userdel
+        /usr/sbin/visudo
+        /usr/bin/setfacl
+        /usr/sbin/semanage
+        /usr/sbin/setenforce
+        /usr/bin/firewall-cmd
+        /usr/sbin/nft
+    )
+    local bin
+    local lines=()
+    for bin in "${candidates[@]}"; do
+        if [[ -x "$bin" ]]; then
+            lines+=("-a always,exit -F path=${bin} -F perm=x -F auid>=1000 -F auid!=unset -k privileged")
+        fi
+    done
+    if [[ "${#lines[@]}" -eq 0 ]]; then
+        printf '# No matching privileged binaries found on this host.'
+    else
+        printf '%s\n' "${lines[@]}"
+    fi
+}
+
+# Filter -w watch rules so paths absent on disk (e.g. Docker before module 13)
+# do not cause augenrules/auditctl to abort with ENOENT. Exported for testing.
+filter_existing_audit_watch_rules() {
+    local file="$1"
+    local root_prefix="${2:-}"
+    local tmp_out
+    tmp_out="$(mktemp)"
+    register_temp_path "$tmp_out"
+
+    local line watch_path check_path
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^-w[[:space:]]+([^[:space:]]+) ]]; then
+            watch_path="${BASH_REMATCH[1]}"
+            check_path="${root_prefix}${watch_path}"
+            if [[ -e "$check_path" ]]; then
+                printf '%s\n' "$line" >>"$tmp_out"
+            else
+                printf '# [path absent] %s\n' "$line" >>"$tmp_out"
+                log_debug "Deferred audit watch for absent path: ${watch_path}"
+            fi
+        else
+            printf '%s\n' "$line" >>"$tmp_out"
+        fi
+    done <"$file"
+
+    mv "$tmp_out" "$file"
 }
 
 _configure_auditd_conf() {
@@ -90,20 +148,19 @@ _configure_auditd_conf() {
 
     write_file_atomic "$tmp_conf" "$conf" 0640 root:root
     rm -f "$tmp_conf"
+
+    # auditd.service sets RefuseManualStop=yes on RHEL/AlmaLinux 10; reload via SIGHUP
+    if [[ "${LAST_WRITE_CHANGED:-0}" -eq 1 && "$DRY_RUN" -eq 0 ]] && is_service_active auditd; then
+        systemctl kill -s HUP auditd >/dev/null 2>&1 || service auditd reload >/dev/null 2>&1 || log_warn "Could not reload auditd.conf via HUP; changes apply on next reboot."
+    fi
 }
 
-module_09_audit() {
-    log_section "Module 09: Auditd & Traceability"
-
-    install_packages audit
-    if pkg_available audispd-plugins; then
-        install_packages audispd-plugins
-    fi
-
-    _configure_auditd_conf
-
-    local syscall_rules
+# Render, filter, install, and load audit rules. Callable from later modules
+# (e.g., 13-containers.sh) so newly installed Docker paths are watched immediately.
+audit_refresh_rules() {
+    local syscall_rules priv_rules
     syscall_rules="$(_build_arch_syscall_rules)"
+    priv_rules="$(_build_privileged_cmd_rules)"
     local final_mode="# Rules remain mutable until AUDIT_IMMUTABLE_RULES=true is set."
     if [[ "${AUDIT_IMMUTABLE_RULES:-false}" == "true" ]]; then
         final_mode="-e 2"
@@ -116,19 +173,19 @@ module_09_audit() {
     register_temp_path "$tmp_rules"
 
     render_template "${_SCRIPT_ROOT_09}/templates/auditd-hardening.rules" "$tmp_rules" \
+        "AUDIT_PRIVILEGED_RULES=${priv_rules}" \
         "AUDIT_SYSCALL_RULES=${syscall_rules}" \
         "AUDIT_FINAL_MODE=${final_mode}"
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        log_dryrun "Would install ${rules_file}, run 'augenrules --load', and enable auditd."
+        log_dryrun "Would install filtered audit rules to ${rules_file} and run 'augenrules --load'."
         rm -f "$tmp_rules"
         return 0
     fi
 
+    filter_existing_audit_watch_rules "$tmp_rules"
     write_file_atomic "$tmp_rules" "$rules_file" 0640 root:root
     rm -f "$tmp_rules"
-
-    enable_and_start_service auditd
 
     if command -v augenrules >/dev/null 2>&1; then
         if ! augenrules --load; then
@@ -137,15 +194,32 @@ module_09_audit() {
         fi
         log_ok "Compiled and loaded persistent audit rules via augenrules."
     fi
+}
 
-    if command -v auditctl >/dev/null 2>&1; then
+module_09_audit() {
+    log_section "Module 09: Auditd & Traceability"
+
+    install_packages audit
+    if pkg_available audispd-plugins; then
+        install_packages audispd-plugins
+    fi
+
+    _configure_auditd_conf
+    enable_and_start_service auditd
+    audit_refresh_rules || return "$EXIT_VALIDATION"
+
+    if [[ "$DRY_RUN" -eq 0 ]] && command -v auditctl >/dev/null 2>&1; then
         local rule_count
         rule_count="$(auditctl -l 2>/dev/null | grep -cv '^No rules' || true)"
+        if [[ "${rule_count:-0}" -eq 0 ]]; then
+            log_error "auditd is running but 0 active audit rules are loaded."
+            return "$EXIT_VALIDATION"
+        fi
         log_ok "Active audit rules loaded: ${rule_count}"
         auditctl -s 2>/dev/null | sed 's/^/  /' || true
     fi
 
-    log_warn "Security limit: local auditd logs can be tampered with by root. Configure remote TLS syslog forwarding (config/logging.conf) to an independent append-only/WORM collector."
+    log_warn "Security limit: local auditd logs can be tampered with by a compromised root account. Configure remote TLS syslog forwarding (config/logging.conf) to an independent append-only/WORM collector."
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

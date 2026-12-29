@@ -33,8 +33,8 @@ create_user() {
         log_error "Refusing to manage root via create_user."
         return "$EXIT_VALIDATION"
     fi
-    if [[ "$role_group" == "wheel" ]]; then
-        log_error "Ordinary users created via create_user must not be added to 'wheel'."
+    if [[ "$role_group" == "wheel" || "$role_group" == "docker" ]]; then
+        log_error "Ordinary users created via create_user must not be added to privileged group '${role_group}'."
         return "$EXIT_VALIDATION"
     fi
 
@@ -116,6 +116,11 @@ grant_directory_access() {
     fi
     require_cmd setfacl getfacl || return "$EXIT_PREREQ"
 
+    if [[ "$DRY_RUN" -eq 0 ]] && ! id "$username" >/dev/null 2>&1; then
+        log_error "Cannot grant directory access: user '${username}' does not exist."
+        return "$EXIT_VALIDATION"
+    fi
+
     if [[ ! -d "$target_dir" ]]; then
         run_cmd mkdir -p "$target_dir"
         run_cmd chmod 0750 "$target_dir"
@@ -123,6 +128,12 @@ grant_directory_access() {
 
     run_cmd setfacl -R -m "u:${username}:${perms}" "$target_dir"
     run_cmd setfacl -R -d -m "u:${username}:${perms}" "$target_dir"
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        if ! getfacl -p "$target_dir" 2>/dev/null | grep -Eq "^user:${username}:"; then
+            log_error "Failed to verify POSIX ACL for '${username}' on ${target_dir}."
+            return "$EXIT_VALIDATION"
+        fi
+    fi
     log_ok "Granted POSIX ACL '${perms}' on ${target_dir} to '${username}'."
 }
 
@@ -195,7 +206,11 @@ revoke_sudo_command() {
     local tmp_sudo
     tmp_sudo="$(mktemp)"
     register_temp_path "$tmp_sudo"
-    grep -Fv " ${cmd_path}" "$sudo_file" >"$tmp_sudo" || true
+    awk -v cmd="$cmd_path" '
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ || /^[[:space:]]*Defaults/ { print; next }
+        $NF == cmd { next }
+        { print }
+    ' "$sudo_file" >"$tmp_sudo"
     write_file_atomic "$tmp_sudo" "$sudo_file" 0440 root:root visudo -cf
     rm -f "$tmp_sudo"
     log_ok "Revoked sudo command '${cmd_path}' from '${username}'."
@@ -282,7 +297,18 @@ module_03_users() {
         log_ok "Admin user '${admin_user}' already exists."
     fi
 
-    run_cmd usermod -s /bin/bash -aG "wheel,${ssh_group}" "$admin_user"
+    # Idempotently ensure shell and group memberships without unnecessary usermod calls
+    local current_shell=""
+    current_shell="$(getent passwd "$admin_user" 2>/dev/null | cut -d: -f7 || true)"
+    if [[ "$current_shell" != "/bin/bash" ]]; then
+        run_cmd usermod -s /bin/bash "$admin_user"
+    fi
+    local req_grp
+    for req_grp in wheel "$ssh_group"; do
+        if ! id -nG "$admin_user" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$req_grp"; then
+            run_cmd usermod -aG "$req_grp" "$admin_user"
+        fi
+    done
     if [[ -d "/home/${admin_user}" ]]; then
         run_cmd chmod 0750 "/home/${admin_user}"
     fi

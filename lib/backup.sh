@@ -21,9 +21,12 @@ init_backup_session() {
 
     local ts
     ts="$(date -u +"%Y%m%dT%H%M%SZ")"
-    local session_dir="${BACKUP_BASE_DIR}/${ts}-$$"
+    mkdir -p "$BACKUP_BASE_DIR"
+    chmod 0700 "$BACKUP_BASE_DIR"
+    local session_dir
+    session_dir="$(mktemp -d "${BACKUP_BASE_DIR}/${ts}-$$.XXXXXX")"
     mkdir -p "${session_dir}/files"
-    chmod 0700 "$BACKUP_BASE_DIR" "$session_dir" "${session_dir}/files"
+    chmod 0700 "$session_dir" "${session_dir}/files"
     : >"${session_dir}/manifest.tsv"
     chmod 0600 "${session_dir}/manifest.tsv"
     BACKUP_SESSION_DIR="$session_dir"
@@ -54,7 +57,7 @@ backup_file() {
         return 0
     fi
 
-    if [[ -e "$target" ]]; then
+    if [[ -e "$target" || -L "$target" ]]; then
         local rel_path="files/${target#/}"
         local dest="${BACKUP_SESSION_DIR}/${rel_path}"
         mkdir -p "$(dirname "$dest")"
@@ -93,20 +96,34 @@ rollback_file() {
 
     if [[ "$existed" == "1" ]]; then
         local src="${session_dir}/${rel_path}"
-        if [[ ! -e "$src" ]]; then
+        if [[ ! -e "$src" && ! -L "$src" ]]; then
             log_error "Backup payload missing: ${src}"
             return 1
         fi
-        mkdir -p "$(dirname "$orig_path")"
-        cp -a "$src" "$orig_path"
-        chmod "$mode" "$orig_path" 2>/dev/null || true
-        chown "${owner}:${group}" "$orig_path" 2>/dev/null || true
+        local parent_dir
+        parent_dir="$(dirname "$orig_path")"
+        mkdir -p "$parent_dir"
+
+        if [[ -L "$src" ]]; then
+            cp -a "$src" "$orig_path"
+        else
+            local staged
+            staged="$(mktemp "${parent_dir}/.almalinux-rollback.XXXXXX")"
+            cp -a "$src" "$staged"
+            chmod "$mode" "$staged"
+            if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+                chown "${owner}:${group}" "$staged"
+            fi
+            mv -f "$staged" "$orig_path"
+        fi
+
         if command -v restorecon >/dev/null 2>&1; then
+            # Non-fatal on non-SELinux test filesystems
             restorecon -F "$orig_path" >/dev/null 2>&1 || true
         fi
         log_ok "Restored ${orig_path} from backup."
     else
-        if [[ -e "$orig_path" ]]; then
+        if [[ -e "$orig_path" || -L "$orig_path" ]]; then
             rm -f "$orig_path"
             log_ok "Removed newly created file during rollback: ${orig_path}"
         fi
@@ -132,13 +149,41 @@ rollback_session() {
     done <"${session_dir}/manifest.tsv"
 
     local errors=0
+    local touched_ssh=0 touched_fw=0 touched_f2b=0 touched_rsyslog=0 touched_sysctl=0
     local i orig_path
     for (( i=${#lines[@]}-1; i>=0; i-- )); do
         IFS=$'\t' read -r orig_path _ <<<"${lines[$i]}"
         if ! rollback_file "$orig_path" "$session_dir"; then
             errors=1
+        else
+            case "$orig_path" in
+                /etc/ssh/*) touched_ssh=1 ;;
+                /etc/firewalld/*) touched_fw=1 ;;
+                /etc/fail2ban/*) touched_f2b=1 ;;
+                /etc/rsyslog*) touched_rsyslog=1 ;;
+                /etc/sysctl.d/*) touched_sysctl=1 ;;
+            esac
         fi
     done
+
+    # Safely reload affected critical daemons on a live root host
+    if [[ "${EUID:-$(id -u)}" -eq 0 && "$errors" -eq 0 ]]; then
+        if [[ "$touched_ssh" -eq 1 ]] && command -v sshd >/dev/null 2>&1 && sshd -t >/dev/null 2>&1; then
+            systemctl reload sshd >/dev/null 2>&1 || log_warn "Could not reload sshd after rollback."
+        fi
+        if [[ "$touched_fw" -eq 1 ]] && command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+            firewall-cmd --reload >/dev/null 2>&1 || log_warn "Could not reload firewalld after rollback."
+        fi
+        if [[ "$touched_f2b" -eq 1 ]] && systemctl is-active --quiet fail2ban 2>/dev/null; then
+            systemctl restart fail2ban >/dev/null 2>&1 || log_warn "Could not restart fail2ban after rollback."
+        fi
+        if [[ "$touched_rsyslog" -eq 1 ]] && systemctl is-active --quiet rsyslog 2>/dev/null; then
+            systemctl restart rsyslog >/dev/null 2>&1 || log_warn "Could not restart rsyslog after rollback."
+        fi
+        if [[ "$touched_sysctl" -eq 1 ]] && command -v sysctl >/dev/null 2>&1; then
+            sysctl --system >/dev/null 2>&1 || log_warn "Could not reapply sysctl after rollback."
+        fi
+    fi
 
     [[ "$errors" -eq 0 ]]
 }

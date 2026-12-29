@@ -54,7 +54,11 @@ ensure_server_identity() {
 
     local final_hostname="${existing_hostname:-$final_name}"
     if [[ -n "${SERVER_DOMAIN:-}" && "$final_hostname" != *.* ]]; then
-        final_hostname="${final_name}"
+        if ! validate_fqdn "${SERVER_DOMAIN}"; then
+            log_error "Invalid SERVER_DOMAIN '${SERVER_DOMAIN}'."
+            return "$EXIT_VALIDATION"
+        fi
+        final_hostname="${final_name}.${SERVER_DOMAIN}"
     fi
 
     local tmp_id

@@ -43,10 +43,12 @@ module_05_crypto() {
     local ssh_ver="unavailable"
     local ssh_kex_avail="unavailable"
     local ssh_key_avail="unavailable"
+    local ssh_sig_avail="unavailable"
     if command -v ssh >/dev/null 2>&1; then
         ssh_ver="$(ssh -V 2>&1 || echo "unknown")"
         ssh_kex_avail="$(ssh -Q kex 2>/dev/null || echo "unavailable")"
         ssh_key_avail="$(ssh -Q key 2>/dev/null || echo "unavailable")"
+        ssh_sig_avail="$(ssh -Q sig 2>/dev/null || echo "unavailable")"
     fi
 
     local sshd_kex_eff="unavailable"
@@ -105,8 +107,11 @@ Generated (UTC): $(date -u +"%Y-%m-%dT%H:%M:%SZ")
 6. Available OpenSSH KEX Algorithms (ssh -Q kex)
 ${ssh_kex_avail}
 
-7. Available OpenSSH Key Algorithms (ssh -Q key)
+7. Available OpenSSH Key & Signature Algorithms (ssh -Q key / ssh -Q sig)
+-- Keys --
 ${ssh_key_avail}
+-- Signatures --
+${ssh_sig_avail}
 
 8. Available OpenSSL KEM Algorithms (openssl list -kem-algorithms)
 ${openssl_kems}

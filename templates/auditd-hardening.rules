@@ -8,6 +8,9 @@
 -f 1
 --backlog_wait_time 60000
 
+# --- Audit Configuration Self-Protection ---
+-w /etc/audit/ -p wa -k audit_config
+
 # --- Time & Clock Modifications ---
 -w /etc/localtime -p wa -k time_change
 -w /etc/chrony.conf -p wa -k time_change
@@ -31,7 +34,6 @@
 
 # --- System Configuration & Network ---
 -w /etc/hosts -p wa -k network_modifications
--w /etc/sysconfig/network -p wa -k network_modifications
 -w /etc/NetworkManager/ -p wa -k network_modifications
 -w /etc/sysctl.conf -p wa -k sysctl_modifications
 -w /etc/sysctl.d/ -p wa -k sysctl_modifications
@@ -44,11 +46,10 @@
 
 # --- Logins, Logouts & Session Events ---
 -w /var/log/lastlog -p wa -k logins
--w /var/log/faillock/ -p wa -k logins
--w /var/run/faillock/ -p wa -k logins
+-w /run/faillock/ -p wa -k logins
 -w /var/log/wtmp -p wa -k session
 -w /var/log/btmp -p wa -k session
--w /var/run/utmp -p wa -k session
+-w /run/utmp -p wa -k session
 
 # --- Scheduled Tasks ---
 -w /etc/crontab -p wa -k cron_changes
@@ -64,11 +65,16 @@
 -w /usr/sbin/modprobe -p x -k kernel_modules
 -w /etc/modprobe.d/ -p wa -k kernel_modules
 
-# --- Container Runtime Configuration ---
+# --- Container Runtime Configuration (avoids noisy /var/lib/docker overlayfs storms) ---
 -w /etc/docker/ -p wa -k docker_config
 -w /usr/bin/docker -p x -k docker_exec
 -w /usr/bin/dockerd -p x -k docker_exec
--w /var/lib/docker/ -p wa -k docker_data
+-w /usr/bin/containerd -p x -k docker_exec
+-w /usr/lib/systemd/system/docker.service -p wa -k docker_config
+-w /usr/lib/systemd/system/docker.socket -p wa -k docker_config
+
+# --- Privileged Administrative Commands (filtered to existing binaries) ---
+{{AUDIT_PRIVILEGED_RULES}}
 
 # --- Architecture-specific Syscall Rules (permissions, exec, modules, time) ---
 {{AUDIT_SYSCALL_RULES}}

@@ -16,16 +16,41 @@ _validate_json_file() {
     return 0
 }
 
-_module_13_check_socket_exposure() {
+# Verify Docker daemon has zero TCP exposure in configs, systemd units, or live sockets.
+verify_docker_no_tcp_exposure() {
+    local daemon_json="${1:-${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}}"
+
     if [[ -d /etc/systemd/system/docker.service.d ]] && grep -RqsE 'tcp://' /etc/systemd/system/docker.service.d/ 2>/dev/null; then
         log_error "Insecure Docker TCP socket detected in /etc/systemd/system/docker.service.d/."
-        return "$EXIT_VALIDATION"
+        return 1
     fi
-    if [[ -f "${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}" ]] && grep -qsE 'tcp://' "${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}" 2>/dev/null; then
-        log_error "Insecure Docker TCP listener detected in ${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}."
-        return "$EXIT_VALIDATION"
+    if [[ -f /usr/lib/systemd/system/docker.service ]] && grep -qsE 'tcp://' /usr/lib/systemd/system/docker.service 2>/dev/null; then
+        log_error "Insecure Docker TCP socket detected in /usr/lib/systemd/system/docker.service."
+        return 1
     fi
-    log_ok "No unencrypted or TCP Docker daemon socket exposure detected."
+    if [[ -f "$daemon_json" ]] && grep -qsE 'tcp://' "$daemon_json" 2>/dev/null; then
+        log_error "Insecure Docker TCP listener detected in ${daemon_json}."
+        return 1
+    fi
+    if command -v ss >/dev/null 2>&1; then
+        if ss -tlpnH 2>/dev/null | grep -Eq '(:2375|:2376)\b'; then
+            log_error "CRITICAL: Live TCP listener detected on Docker API port 2375/2376!"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Verify ADMIN_USER is NOT a member of the root-equivalent docker group.
+verify_admin_not_in_docker_group() {
+    local admin_user="${1:-${ADMIN_USER:-lane}}"
+    if id "$admin_user" >/dev/null 2>&1; then
+        if id -nG "$admin_user" | tr ' ' '\n' | grep -Fxq "docker"; then
+            log_error "Security invariant violated: user '${admin_user}' belongs to the 'docker' group (root-equivalent privileges)."
+            return 1
+        fi
+    fi
+    return 0
 }
 
 module_13_containers() {
@@ -34,6 +59,14 @@ module_13_containers() {
     if [[ "${CONTAINER_ENGINE:-docker}" != "docker" ]]; then
         log_error "Unsupported container engine '${CONTAINER_ENGINE}'."
         return "$EXIT_VALIDATION"
+    fi
+
+    # Refuse simultaneous Docker + Podman installation without explicit cleanup
+    if pkg_installed podman-docker || pkg_installed podman; then
+        log_error "Conflicting Podman package detected (podman / podman-docker). Remove Podman explicitly before installing Docker CE."
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+            return "$EXIT_VALIDATION"
+        fi
     fi
 
     local repo_url="${DOCKER_REPO_URL:-https://download.docker.com/linux/centos/docker-ce.repo}"
@@ -45,12 +78,17 @@ module_13_containers() {
         else
             log_info "Adding official Docker CE repository..."
             dnf config-manager --add-repo "$repo_url"
-            if [[ -f "$repo_file" ]] && ! grep -q '^gpgcheck=1' "$repo_file"; then
-                log_warn "Verify GPG signature checking is enabled in ${repo_file}."
-            fi
         fi
     else
         log_ok "Docker CE repository already configured: ${repo_file}"
+    fi
+
+    if [[ "$DRY_RUN" -eq 0 && -f "$repo_file" ]]; then
+        if ! grep -q '^gpgcheck=1' "$repo_file"; then
+            log_error "Docker repository ${repo_file} does not enforce gpgcheck=1. Refusing unsigned packages."
+            return "$EXIT_VALIDATION"
+        fi
+        log_ok "Verified GPG signature verification enabled in ${repo_file}."
     fi
 
     local docker_pkgs=(
@@ -77,21 +115,44 @@ module_13_containers() {
         "DOCKER_LOG_MAX_FILE=${DOCKER_LOG_MAX_FILE:-5}"
 
     write_file_atomic "$tmp_dj" "$daemon_json" 0644 root:root _validate_json_file
+    local daemon_changed="${LAST_WRITE_CHANGED:-0}"
     rm -f "$tmp_dj"
-
-    _module_13_check_socket_exposure || return "$EXIT_VALIDATION"
 
     enable_and_start_service containerd
     enable_and_start_service docker
 
+    if [[ "$daemon_changed" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
+        log_info "Restarting Docker daemon to apply updated ${daemon_json}..."
+        systemctl restart docker
+    fi
+
     if [[ "$DRY_RUN" -eq 0 ]]; then
+        verify_docker_no_tcp_exposure "$daemon_json" || return "$EXIT_VALIDATION"
+        log_ok "Verified zero Docker TCP socket exposure."
+
+        verify_admin_not_in_docker_group "${ADMIN_USER:-lane}" || return "$EXIT_VALIDATION"
+        log_ok "Verified '${ADMIN_USER:-lane}' is not in the root-equivalent 'docker' group."
+
         if is_service_active firewalld; then
             firewall-cmd --reload >/dev/null 2>&1 || true
-            log_info "Reloaded firewalld to preserve clean Docker/firewalld state."
+            if firewall-cmd --get-zones 2>/dev/null | grep -qw "docker"; then
+                log_info "firewalld 'docker' zone active (bind internal containers to 127.0.0.1 or internal Compose networks)."
+            fi
         fi
+
+        if command -v nft >/dev/null 2>&1; then
+            log_debug "Active nftables tables: $(nft list tables 2>/dev/null | tr '\n' '; ')"
+        fi
+
+        # Refresh auditd watch rules so newly installed /etc/docker & dockerd are audited immediately
+        if is_service_active auditd && [[ -f "${_SCRIPT_ROOT_13}/modules/09-audit.sh" ]]; then
+            # shellcheck source=./09-audit.sh
+            source "${_SCRIPT_ROOT_13}/modules/09-audit.sh"
+            audit_refresh_rules || log_warn "Could not refresh auditd rules after Docker install."
+        fi
+
         log_info "Docker version: $(docker --version 2>/dev/null || echo 'unavailable')"
         log_info "Docker Compose version: $(docker compose version 2>/dev/null || echo 'unavailable')"
-        log_info "Security invariant preserved: no users were automatically added to the 'docker' group."
     fi
 }
 

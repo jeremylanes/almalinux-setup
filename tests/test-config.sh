@@ -135,6 +135,28 @@ assert_fail "reject SSH_PORT=99999" bash -c "
     validate_all_configs
 "
 
+# Negative test: reject FIREWALL_ZONE_TARGET=ACCEPT
+assert_fail "reject FIREWALL_ZONE_TARGET=ACCEPT" bash -c "
+    source '${SCRIPT_DIR}/lib/logging.sh'
+    source '${SCRIPT_DIR}/lib/validation.sh'
+    source '${SCRIPT_DIR}/lib/backup.sh'
+    source '${SCRIPT_DIR}/lib/common.sh'
+    load_configs '${SCRIPT_DIR}/config'
+    FIREWALL_ZONE_TARGET=ACCEPT
+    validate_all_configs
+"
+
+# Negative test: reject invalid SERVER_DOMAIN
+assert_fail "reject invalid SERVER_DOMAIN" bash -c "
+    source '${SCRIPT_DIR}/lib/logging.sh'
+    source '${SCRIPT_DIR}/lib/validation.sh'
+    source '${SCRIPT_DIR}/lib/backup.sh'
+    source '${SCRIPT_DIR}/lib/common.sh'
+    load_configs '${SCRIPT_DIR}/config'
+    SERVER_DOMAIN='BAD_DOMAIN!'
+    validate_all_configs
+"
+
 printf '\n=== 3. Hostname, Username, SSH Key, and Sudo Validators ===\n'
 assert_ok "valid hostname 'stark'" validate_hostname "stark"
 assert_ok "valid hostname 'iron-man-01'" validate_hostname "iron-man-01"
@@ -187,6 +209,49 @@ render_template "${SCRIPT_DIR}/templates/ssh-hardening.conf" "${TMP_TEST_DIR}/ss
     "SSH_HOSTKEY_ALGORITHMS=ssh-ed25519" \
     "SSH_PUBKEY_ALGORITHMS=ssh-ed25519"
 assert_ok "render ssh-hardening.conf cleanly" test -s "${TMP_TEST_DIR}/ssh.conf"
+assert_fail "ssh-hardening.conf omits deprecated Protocol 2" grep -Eq '^[[:space:]]*Protocol[[:space:]]+2' "${TMP_TEST_DIR}/ssh.conf"
+
+render_template "${SCRIPT_DIR}/templates/auditd-hardening.rules" "${TMP_TEST_DIR}/audit.rules" \
+    "AUDIT_PRIVILEGED_RULES=# none" \
+    "AUDIT_SYSCALL_RULES=# none" \
+    "AUDIT_FINAL_MODE=# mutable"
+assert_ok "render auditd-hardening.rules cleanly" test -s "${TMP_TEST_DIR}/audit.rules"
+assert_fail "auditd-hardening.rules does not watch noisy /var/lib/docker/" grep -Fq '/var/lib/docker/' "${TMP_TEST_DIR}/audit.rules"
+
+render_template "${SCRIPT_DIR}/templates/journald-hardening.conf" "${TMP_TEST_DIR}/journald.conf" \
+    "JOURNALD_STORAGE=persistent" \
+    "JOURNALD_COMPRESS=yes" \
+    "JOURNALD_SEAL=yes" \
+    "JOURNALD_SYSTEM_MAX_USE=1G" \
+    "JOURNALD_SYSTEM_KEEP_FREE=2G" \
+    "JOURNALD_SYSTEM_MAX_FILE_SIZE=100M" \
+    "JOURNALD_MAX_RETENTION_SEC=30day" \
+    "JOURNALD_RATE_LIMIT_INTERVAL=30s" \
+    "JOURNALD_RATE_LIMIT_BURST=10000"
+assert_ok "render journald-hardening.conf cleanly" test -s "${TMP_TEST_DIR}/journald.conf"
+
+render_template "${SCRIPT_DIR}/templates/rsyslog-remote-tls.conf.example" "${TMP_TEST_DIR}/rsyslog-tls.conf" \
+    "RSYSLOG_REMOTE_HOST=logs.example.internal" \
+    "RSYSLOG_REMOTE_PORT=6514" \
+    "RSYSLOG_REMOTE_CA_CERT=/etc/pki/tls/certs/ca.pem" \
+    "RSYSLOG_REMOTE_MTLS_LINES=# server-auth" \
+    "RSYSLOG_REMOTE_PERMITTED_PEER=logs.example.internal"
+assert_ok "render rsyslog-remote-tls.conf.example cleanly" test -s "${TMP_TEST_DIR}/rsyslog-tls.conf"
+
+render_template "${SCRIPT_DIR}/templates/dnf-automatic.conf" "${TMP_TEST_DIR}/dnf-auto.conf" \
+    "DNF_AUTOMATIC_UPGRADE_TYPE=security" \
+    "DNF_AUTOMATIC_DOWNLOAD=yes" \
+    "DNF_AUTOMATIC_APPLY=yes" \
+    "DNF_AUTOMATIC_REBOOT=never" \
+    "DNF_AUTOMATIC_REBOOT_COMMAND=shutdown -r +5" \
+    "DNF_AUTOMATIC_EMIT_VIA=stdio" \
+    "SERVER_NAME=stark"
+assert_ok "render dnf-automatic.conf cleanly" test -s "${TMP_TEST_DIR}/dnf-auto.conf"
+
+render_template "${SCRIPT_DIR}/templates/sysctl-hardening.conf" "${TMP_TEST_DIR}/sysctl.conf" \
+    "SYSCTL_IP_FORWARD_INT=1" \
+    "SYSCTL_RP_FILTER=1"
+assert_ok "render sysctl-hardening.conf cleanly" test -s "${TMP_TEST_DIR}/sysctl.conf"
 
 render_template "${SCRIPT_DIR}/templates/fail2ban-sshd.local" "${TMP_TEST_DIR}/f2b.local" \
     "FAIL2BAN_BANTIME=1h" \

@@ -10,7 +10,11 @@ _SCRIPT_ROOT_08="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 module_08_fail2ban() {
     log_section "Module 08: Fail2ban (SSH Protection)"
 
-    install_packages fail2ban fail2ban-firewalld
+    local f2b_pkgs=(fail2ban fail2ban-firewalld)
+    if pkg_available fail2ban-systemd; then
+        f2b_pkgs+=(fail2ban-systemd)
+    fi
+    install_packages "${f2b_pkgs[@]}"
 
     local ignore_ips="${FAIL2BAN_IGNOREIP:-127.0.0.1/8 ::1}"
     if [[ -n "${FIREWALL_TRUSTED_CIDRS:-}" ]]; then
@@ -57,7 +61,12 @@ module_08_fail2ban() {
     if command -v fail2ban-client >/dev/null 2>&1; then
         log_info "Fail2ban status:"
         fail2ban-client status 2>/dev/null | sed 's/^/  /' || true
-        fail2ban-client status sshd 2>/dev/null | sed 's/^/  /' || log_warn "sshd jail not yet reporting status."
+        if ! fail2ban-client status sshd >/dev/null 2>&1; then
+            log_error "Fail2ban 'sshd' jail failed to initialize or is inactive!"
+            return "$EXIT_VALIDATION"
+        fi
+        fail2ban-client status sshd | sed 's/^/  /'
+        log_ok "Fail2ban 'sshd' jail verified active."
     fi
 }
 

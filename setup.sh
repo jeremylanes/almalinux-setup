@@ -248,13 +248,13 @@ main() {
             exit $?
             ;;
         check)
-            run_module_by_id "00-preflight" || exit $?
+            run_module_by_id "00-preflight"
             run_module_by_id "15-validation"
-            exit $?
+            exit "$EXIT_OK"
             ;;
         report)
             run_module_by_id "15-validation"
-            exit $?
+            exit "$EXIT_OK"
             ;;
         module)
             if [[ "$DRY_RUN" -eq 0 && "$CHECK_ONLY" -eq 0 ]]; then
@@ -265,7 +265,9 @@ main() {
             fi
             local m
             for m in "${SELECTED_MODULES[@]}"; do
-                run_module_by_id "$m" || exit $?
+                # Invoke directly (not on LHS of ||) so set -Eeuo pipefail and
+                # the ERR trap rollback remain active throughout the module.
+                run_module_by_id "$m"
             done
             _ROLLBACK_ON_ERROR=0
             log_ok "Requested module execution completed."
@@ -288,7 +290,9 @@ main() {
                     log_dryrun "Skipping live validation report pass during --dry-run."
                     continue
                 fi
-                run_module_by_id "$m" || exit $?
+                # Invoke directly (not on LHS of ||) so set -Eeuo pipefail and
+                # the ERR trap rollback remain active throughout the module.
+                run_module_by_id "$m"
             done
 
             _ROLLBACK_ON_ERROR=0

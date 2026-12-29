@@ -5,6 +5,15 @@ set -Eeuo pipefail
 # modules/07-selinux.sh: Enforce SELinux, manage contexts, inspect AVC denials
 # =============================================================================
 
+_selinux_type_exists() {
+    local sel_type="$1"
+    if command -v seinfo >/dev/null 2>&1; then
+        seinfo -t "$sel_type" >/dev/null 2>&1
+        return $?
+    fi
+    return 0
+}
+
 _ensure_fcontext() {
     local path_regex="$1"
     local sel_type="$2"
@@ -13,21 +22,39 @@ _ensure_fcontext() {
     if ! command -v semanage >/dev/null 2>&1; then
         return 0
     fi
-    if semanage fcontext -l 2>/dev/null | grep -Fq "$path_regex"; then
-        log_debug "SELinux fcontext already defined for ${path_regex}"
+
+    if ! _selinux_type_exists "$sel_type"; then
+        log_warn "SELinux type '${sel_type}' is not defined in current policy yet; deferring fcontext for ${path_regex}."
+        return 0
+    fi
+
+    local existing_line
+    existing_line="$(semanage fcontext -l -C 2>/dev/null | awk -v p="$path_regex" '$1 == p { print; exit }' || true)"
+    if [[ -n "$existing_line" ]]; then
+        if printf '%s\n' "$existing_line" | grep -q ":${sel_type}:"; then
+            log_debug "SELinux fcontext already set to ${sel_type} for ${path_regex}"
+        else
+            run_cmd semanage fcontext -m -t "$sel_type" "$path_regex"
+            log_ok "Updated SELinux fcontext to ${sel_type} for ${path_regex}"
+        fi
     else
         run_cmd semanage fcontext -a -t "$sel_type" "$path_regex"
         log_ok "Added SELinux fcontext ${sel_type} for ${path_regex}"
     fi
+
     if [[ -d "$restore_dir" && "$DRY_RUN" -eq 0 ]]; then
-        restorecon -RF "$restore_dir" >/dev/null 2>&1 || true
+        restorecon -RF "$restore_dir" >/dev/null 2>&1 || log_warn "restorecon reported warnings on ${restore_dir}"
     fi
 }
 
 module_07_selinux() {
     log_section "Module 07: SELinux (Enforcing)"
 
-    install_packages policycoreutils policycoreutils-python-utils selinux-policy-targeted setools-console
+    local se_pkgs=(policycoreutils policycoreutils-python-utils selinux-policy-targeted setools-console)
+    if pkg_available container-selinux; then
+        se_pkgs+=(container-selinux)
+    fi
+    install_packages "${se_pkgs[@]}"
 
     local selinux_conf="/etc/selinux/config"
     if [[ -f "$selinux_conf" ]]; then
@@ -69,7 +96,10 @@ module_07_selinux() {
                 ;;
         esac
     else
-        log_warn "getenforce command not available."
+        log_error "getenforce command not available; cannot confirm SELinux Enforcing mode."
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+            return "$EXIT_PREREQ"
+        fi
     fi
 
     # Configure contexts for application and custom log directories
@@ -82,6 +112,7 @@ module_07_selinux() {
     # Surface recent AVC denials for human review (never auto-generate audit2allow policies)
     if [[ "$DRY_RUN" -eq 0 ]] && command -v ausearch >/dev/null 2>&1; then
         local avc_count
+        # grep -c returns exit 1 when count is 0
         avc_count="$(ausearch -m AVC,USER_AVC -ts recent 2>/dev/null | grep -c 'type=AVC' || true)"
         if [[ "${avc_count:-0}" -gt 0 ]]; then
             log_warn "Detected ${avc_count} recent SELinux AVC denial(s). Review with: sudo ausearch -m AVC,USER_AVC -ts recent"

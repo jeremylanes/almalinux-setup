@@ -31,6 +31,8 @@ LOCK_FILE="${LOCK_FILE:-/run/almalinux-setup.lock}"
 _LOCK_FD=""
 _TEMP_PATHS=()
 _ROLLBACK_ON_ERROR="${_ROLLBACK_ON_ERROR:-0}"
+_ROLLBACK_PERFORMED=0
+LAST_WRITE_CHANGED=0
 
 register_temp_path() {
     local path="$1"
@@ -55,7 +57,8 @@ _on_error_trap() {
     local line_no="$2"
     local cmd="${3:-unknown}"
     log_error "Command failed (exit=${exit_code}, line=${line_no}): ${cmd}"
-    if [[ "${_ROLLBACK_ON_ERROR:-0}" -eq 1 && -n "${BACKUP_SESSION_DIR:-}" && -f "${BACKUP_SESSION_DIR}/manifest.tsv" ]]; then
+    if [[ "${_ROLLBACK_ON_ERROR:-0}" -eq 1 && "${_ROLLBACK_PERFORMED:-0}" -eq 0 && -n "${BACKUP_SESSION_DIR:-}" && -f "${BACKUP_SESSION_DIR}/manifest.tsv" ]]; then
+        _ROLLBACK_PERFORMED=1
         log_warn "Attempting automatic rollback from session: ${BACKUP_SESSION_DIR}"
         if rollback_session "$BACKUP_SESSION_DIR"; then
             log_ok "Automatic rollback completed."
@@ -133,10 +136,11 @@ confirm_action() {
 
     if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
         if [[ "$default_yes" == "true" ]]; then
+            log_info "Non-interactive mode: proceeding with default-safe action (${prompt})"
             return 0
         fi
-        log_info "Non-interactive mode: auto-approving configured action (${prompt})"
-        return 0
+        log_error "Non-interactive mode: refusing unconfirmed destructive/high-risk action (${prompt})"
+        return 1
     fi
 
     if [[ ! -t 0 ]]; then
@@ -157,7 +161,11 @@ confirm_action() {
         y|yes) return 0 ;;
         n|no) return 1 ;;
         "")
-            [[ "$default_yes" == "true" ]] && return 0 || return 1
+            if [[ "$default_yes" == "true" ]]; then
+                return 0
+            else
+                return 1
+            fi
             ;;
         *) return 1 ;;
     esac
@@ -274,6 +282,8 @@ write_file_atomic() {
         fi
     fi
 
+    LAST_WRITE_CHANGED=0
+
     if [[ "$DRY_RUN" -eq 1 ]]; then
         log_dryrun "Would write ${dest_path} (mode=${mode}, owner=${owner_group})"
         return 0
@@ -282,8 +292,8 @@ write_file_atomic() {
     # Skip write if destination already has identical content, mode, and owner
     if [[ -f "$dest_path" ]] && cmp -s "$src_file" "$dest_path"; then
         local current_mode current_owner
-        current_mode="$(stat -c '%a' "$dest_path" 2>/dev/null || true)"
-        current_owner="$(stat -c '%U:%G' "$dest_path" 2>/dev/null || true)"
+        current_mode="$(stat -c '%a' "$dest_path" 2>/dev/null || echo "")"
+        current_owner="$(stat -c '%U:%G' "$dest_path" 2>/dev/null || echo "")"
         if [[ "$current_mode" == "${mode#0}" || "$current_mode" == "$mode" ]]; then
             if [[ "$current_owner" == "$owner_group" ]]; then
                 log_debug "Unchanged file (idempotent skip): ${dest_path}"
@@ -305,12 +315,15 @@ write_file_atomic() {
 
     local staged
     staged="$(mktemp "${dest_dir}/.almalinux-setup.XXXXXX")"
+    register_temp_path "$staged"
     cp "$src_file" "$staged"
     chmod "$mode" "$staged"
     chown "$owner_group" "$staged"
     mv -f "$staged" "$dest_path"
+    LAST_WRITE_CHANGED=1
 
     if command -v restorecon >/dev/null 2>&1; then
+        # restorecon may return non-zero on non-SELinux filesystems or unit-test tmpfs
         restorecon -F "$dest_path" >/dev/null 2>&1 || true
     fi
 

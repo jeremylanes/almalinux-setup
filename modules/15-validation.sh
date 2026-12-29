@@ -42,14 +42,14 @@ module_15_validation() {
 
     local id_file="${SERVER_IDENTITY_FILE:-/etc/server-identity}"
     if [[ -f "$id_file" ]]; then
-        local uuid_val name_val host_val
+        local uuid_val expected_host host_val
         uuid_val="$(awk -F= '$1=="UUID"{print $2; exit}' "$id_file")"
-        name_val="$(awk -F= '$1=="NAME"{print $2; exit}' "$id_file")"
+        expected_host="$(awk -F= '$1=="HOSTNAME"{print $2; exit}' "$id_file")"
         host_val="$(hostnamectl --static 2>/dev/null || hostname -s 2>/dev/null || true)"
-        if [[ -n "$name_val" && "$host_val" == "$name_val" ]]; then
+        if [[ -n "$expected_host" && "$host_val" == "$expected_host" ]]; then
             _report_line OK "Hostname" "$host_val"
         else
-            _report_line WARN "Hostname" "runtime=${host_val:-unknown}, identity=${name_val:-unset}"
+            _report_line WARN "Hostname" "runtime=${host_val:-unknown}, identity=${expected_host:-unset}"
         fi
         if [[ "$uuid_val" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
             _report_line OK "UUID" "$uuid_val"
@@ -59,6 +59,12 @@ module_15_validation() {
     else
         _report_line FAIL "Hostname" "${id_file} not found"
         _report_line FAIL "UUID" "${id_file} not found"
+    fi
+
+    if is_service_active chronyd; then
+        _report_line OK "Chrony time sync" "chronyd active"
+    else
+        _report_line FAIL "Chrony time sync" "chronyd inactive"
     fi
 
     # --- Users ---
@@ -83,20 +89,22 @@ module_15_validation() {
         _report_line FAIL "sudo" "/etc/sudoers.d/10-almalinux-setup-admin missing"
     fi
     if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-        local ak="/home/${admin_user}/.ssh/authorized_keys"
-        if [[ -s "$ak" ]]; then
-            local ak_perm
+        local ssh_dir="/home/${admin_user}/.ssh"
+        local ak="${ssh_dir}/authorized_keys"
+        if [[ -d "$ssh_dir" && -s "$ak" ]]; then
+            local dir_perm ak_perm
+            dir_perm="$(stat -c '%a' "$ssh_dir" 2>/dev/null || echo '')"
             ak_perm="$(stat -c '%a' "$ak" 2>/dev/null || echo '')"
-            if [[ "$ak_perm" == "600" ]]; then
-                _report_line OK "SSH public key" "mode 0600"
+            if [[ "$dir_perm" == "700" && "$ak_perm" == "600" ]]; then
+                _report_line OK "SSH public key & permissions" ".ssh=0700, authorized_keys=0600"
             else
-                _report_line WARN "SSH public key" "mode=${ak_perm}, expected 600"
+                _report_line FAIL "SSH public key & permissions" ".ssh=${dir_perm}, authorized_keys=${ak_perm}"
             fi
         else
-            _report_line FAIL "SSH public key" "no keys in ${ak}"
+            _report_line FAIL "SSH public key & permissions" "no keys in ${ak}"
         fi
     else
-        _report_line SKIP "SSH public key" "requires root to inspect authorized_keys"
+        _report_line SKIP "SSH public key & permissions" "requires root to inspect authorized_keys"
     fi
 
     # --- SSH ---
@@ -109,23 +117,27 @@ module_15_validation() {
         else
             _report_line FAIL "Root login disabled" "permitrootlogin is not no"
         fi
-        if printf '%s\n' "$eff" | grep -Fxq "passwordauthentication no"; then
+        if printf '%s\n' "$eff" | grep -Fxq "passwordauthentication no" \
+            && printf '%s\n' "$eff" | grep -Fxq "kbdinteractiveauthentication no" \
+            && printf '%s\n' "$eff" | grep -Fxq "permitemptypasswords no"; then
             _report_line OK "Password authentication disabled"
         else
-            _report_line FAIL "Password authentication disabled" "passwordauthentication is not no"
+            _report_line FAIL "Password authentication disabled" "password or kbdinteractive still enabled"
         fi
-        if printf '%s\n' "$eff" | grep -Fxq "pubkeyauthentication yes"; then
+        if printf '%s\n' "$eff" | grep -Fxq "pubkeyauthentication yes" \
+            && printf '%s\n' "$eff" | grep -Fxq "authenticationmethods publickey"; then
             _report_line OK "Public key authentication enabled"
         else
-            _report_line FAIL "Public key authentication enabled" "pubkeyauthentication is not yes"
+            _report_line FAIL "Public key authentication enabled" "pubkeyauthentication/authenticationmethods mismatch"
         fi
         if printf '%s\n' "$eff" | grep -Eq '^kexalgorithms .*mlkem768x25519-sha256'; then
             _report_line OK "Post-quantum KEX availability" "mlkem768x25519-sha256 active"
         elif printf '%s\n' "$eff" | grep -Eq '^kexalgorithms .*sntrup761x25519-sha512'; then
             _report_line OK "Post-quantum KEX availability" "sntrup761x25519-sha512 active"
         else
-            _report_line WARN "Post-quantum KEX availability" "hybrid PQ KEX not active"
+            _report_line WARN "Post-quantum KEX availability" "hybrid PQ KEX not active; classical curve25519 used"
         fi
+        _report_line WARN "External SSH login check" "requires independent manual test from external host"
     else
         _report_line SKIP "Root login disabled" "requires root and sshd"
         _report_line SKIP "Password authentication disabled" "requires root and sshd"
@@ -148,21 +160,74 @@ module_15_validation() {
     fi
 
     if is_service_active firewalld; then
-        _report_line OK "Firewalld active"
+        local zone="${FIREWALL_DEFAULT_ZONE:-public}"
+        local target=""
+        target="$(firewall-cmd --permanent --zone="$zone" --get-target 2>/dev/null || echo 'unknown')"
+        if [[ "$target" == "ACCEPT" ]]; then
+            _report_line FAIL "Firewalld active & restrictive" "zone '${zone}' target is ACCEPT"
+        else
+            _report_line OK "Firewalld active & restrictive" "zone=${zone}, target=${target}"
+        fi
     else
-        _report_line FAIL "Firewalld active" "service inactive"
+        _report_line FAIL "Firewalld active & restrictive" "service inactive"
+    fi
+
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]] && command -v nft >/dev/null 2>&1; then
+        if nft list tables 2>/dev/null | grep -q 'table inet firewalld'; then
+            _report_line OK "nftables ruleset" "table inet firewalld loaded"
+        else
+            _report_line FAIL "nftables ruleset" "table inet firewalld missing"
+        fi
+    else
+        _report_line SKIP "nftables ruleset" "requires root and nft"
     fi
 
     if is_service_active fail2ban; then
-        _report_line OK "Fail2ban active"
+        if [[ "${EUID:-$(id -u)}" -eq 0 ]] && command -v fail2ban-client >/dev/null 2>&1; then
+            if fail2ban-client status sshd >/dev/null 2>&1; then
+                _report_line OK "Fail2ban active" "sshd jail active"
+            else
+                _report_line FAIL "Fail2ban active" "sshd jail inactive"
+            fi
+        else
+            _report_line OK "Fail2ban active"
+        fi
     else
         _report_line FAIL "Fail2ban active" "service inactive"
     fi
 
     if is_service_active auditd; then
-        _report_line OK "Auditd active"
+        if [[ "${EUID:-$(id -u)}" -eq 0 ]] && command -v auditctl >/dev/null 2>&1; then
+            local rcount
+            rcount="$(auditctl -l 2>/dev/null | grep -cv '^No rules' || true)"
+            if [[ "${rcount:-0}" -gt 0 ]]; then
+                _report_line OK "Auditd active" "${rcount} rules loaded"
+            else
+                _report_line FAIL "Auditd active" "0 rules loaded"
+            fi
+        else
+            _report_line OK "Auditd active"
+        fi
     else
         _report_line FAIL "Auditd active" "service inactive"
+    fi
+
+    if [[ -d /var/log/journal ]] && is_service_active systemd-journald; then
+        _report_line OK "Journald persistent" "/var/log/journal present"
+    else
+        _report_line FAIL "Journald persistent" "/var/log/journal missing or journald inactive"
+    fi
+
+    if command -v sysctl >/dev/null 2>&1; then
+        local syncookies hardlinks dumpable
+        syncookies="$(sysctl -n net.ipv4.tcp_syncookies 2>/dev/null || echo '')"
+        hardlinks="$(sysctl -n fs.protected_hardlinks 2>/dev/null || echo '')"
+        dumpable="$(sysctl -n fs.suid_dumpable 2>/dev/null || echo '')"
+        if [[ "$syncookies" == "1" && "$hardlinks" == "1" && "$dumpable" == "0" ]]; then
+            _report_line OK "Sysctl hardening" "syncookies=1, hardlinks=1, suid_dumpable=0"
+        else
+            _report_line WARN "Sysctl hardening" "syncookies=${syncookies}, hardlinks=${hardlinks}, suid_dumpable=${dumpable}"
+        fi
     fi
 
     # --- Updates ---
@@ -179,6 +244,12 @@ module_15_validation() {
     if command -v bat >/dev/null 2>&1; then _report_line OK "Bat"; else _report_line FAIL "Bat" "not installed"; fi
     if command -v herdr >/dev/null 2>&1; then _report_line OK "Herdr"; else _report_line FAIL "Herdr" "not installed"; fi
     if command -v btop >/dev/null 2>&1; then _report_line OK "Btop"; else _report_line FAIL "Btop" "not installed"; fi
+    if command -v git >/dev/null 2>&1; then _report_line OK "Git"; else _report_line FAIL "Git" "not installed"; fi
+    if command -v rg >/dev/null 2>&1 && command -v fd >/dev/null 2>&1 && command -v fzf >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+        _report_line OK "Core CLI utilities" "rg, fd, fzf, jq"
+    else
+        _report_line FAIL "Core CLI utilities" "one or more of rg/fd/fzf/jq missing"
+    fi
 
     # --- Containers ---
     printf '\nContainers\n'
@@ -194,6 +265,18 @@ module_15_validation() {
         _report_line OK "Docker Compose"
     else
         _report_line FAIL "Docker Compose" "plugin unavailable"
+    fi
+
+    if command -v ss >/dev/null 2>&1 && ss -tlpnH 2>/dev/null | grep -Eq '(:2375|:2376)\b'; then
+        _report_line FAIL "Docker TCP socket closed" "port 2375/2376 listening"
+    else
+        _report_line OK "Docker TCP socket closed"
+    fi
+
+    if id "$admin_user" >/dev/null 2>&1 && id -nG "$admin_user" | tr ' ' '\n' | grep -Fxq "docker"; then
+        _report_line FAIL "Admin not in docker group" "${admin_user} has root-equivalent docker group access"
+    else
+        _report_line OK "Admin not in docker group"
     fi
 
     printf '\nSummary: passed=%d warnings=%d failed=%d\n' "$_VAL_PASSES" "$_VAL_WARNS" "$_VAL_FAILS"
