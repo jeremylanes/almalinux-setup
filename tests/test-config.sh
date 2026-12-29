@@ -292,24 +292,28 @@ assert_ok "setup.sh --list-modules" "${SCRIPT_DIR}/setup.sh" --list-modules
 assert_fail "setup.sh rejects unknown option" "${SCRIPT_DIR}/setup.sh" --does-not-exist
 assert_fail "setup.sh rejects unknown module" "${SCRIPT_DIR}/setup.sh" --module nonexistent
 
-printf '\n=== 7. One-Shot Installer (install.sh) Checks ===\n'
-assert_ok "install.sh --help" "${SCRIPT_DIR}/install.sh" --help
-assert_ok "install.sh --version" "${SCRIPT_DIR}/install.sh" --version
-assert_fail "install.sh rejects invalid repo" "${SCRIPT_DIR}/install.sh" --repo "bad repo;rm" --no-symlink --install-dir "${TMP_TEST_DIR}/inst"
-assert_fail "install.sh rejects path-traversal ref" "${SCRIPT_DIR}/install.sh" --ref "../etc" --no-symlink --install-dir "${TMP_TEST_DIR}/inst"
-assert_fail "install.sh rejects malformed sha256" "${SCRIPT_DIR}/install.sh" --sha256 "not-a-hash" --no-symlink --install-dir "${TMP_TEST_DIR}/inst"
+printf '\n=== 7. One-Shot Runner (install.sh) Checks ===\n'
+assert_ok "install.sh --installer-help" "${SCRIPT_DIR}/install.sh" --installer-help
+assert_ok "install.sh --installer-version" "${SCRIPT_DIR}/install.sh" --installer-version
+assert_fail "install.sh rejects empty args" "${SCRIPT_DIR}/install.sh"
+assert_fail "install.sh rejects invalid repo" "${SCRIPT_DIR}/install.sh" --repo "bad repo;rm" --version
+assert_fail "install.sh rejects path-traversal ref" "${SCRIPT_DIR}/install.sh" --ref "../etc" --version
+assert_fail "install.sh rejects malformed sha256" "${SCRIPT_DIR}/install.sh" --sha256 "not-a-hash" --version
 
-# Build a clean local tarball of this repo and test SHA-256 verification + offline install
+# Build a clean local tarball of this repo and test SHA-256 verification + ephemeral & --keep modes
 TEST_TARBALL="${TMP_TEST_DIR}/almalinux-setup-test.tar.gz"
 tar --exclude='.git' -czf "$TEST_TARBALL" -C "$(dirname "$SCRIPT_DIR")" "$(basename "$SCRIPT_DIR")"
 TEST_SHA="$(sha256sum "$TEST_TARBALL" | awk '{print $1}')"
 BAD_TEST_SHA="0000000000000000000000000000000000000000000000000000000000000000"
 
 assert_fail "install.sh aborts on SHA-256 mismatch" \
-    "${SCRIPT_DIR}/install.sh" --archive "$TEST_TARBALL" --sha256 "$BAD_TEST_SHA" --no-symlink --install-dir "${TMP_TEST_DIR}/inst-bad"
-assert_ok "install.sh installs cleanly from verified tarball" \
-    "${SCRIPT_DIR}/install.sh" --archive "$TEST_TARBALL" --sha256 "$TEST_SHA" --no-symlink --install-dir "${TMP_TEST_DIR}/inst-ok"
-assert_ok "installed setup.sh works after extraction" "${TMP_TEST_DIR}/inst-ok/setup.sh" --version
+    "${SCRIPT_DIR}/install.sh" --archive "$TEST_TARBALL" --sha256 "$BAD_TEST_SHA" --version
+assert_ok "install.sh runs setup.sh ephemerally (default mode leaves nothing behind)" \
+    "${SCRIPT_DIR}/install.sh" --archive "$TEST_TARBALL" --sha256 "$TEST_SHA" --install-dir "${TMP_TEST_DIR}/should-not-exist" --version
+assert_fail "ephemeral mode did not create install-dir" test -e "${TMP_TEST_DIR}/should-not-exist"
+assert_ok "install.sh --keep installs cleanly from verified tarball" \
+    "${SCRIPT_DIR}/install.sh" --keep --archive "$TEST_TARBALL" --sha256 "$TEST_SHA" --no-symlink --install-dir "${TMP_TEST_DIR}/inst-ok"
+assert_ok "installed setup.sh works after --keep extraction" "${TMP_TEST_DIR}/inst-ok/setup.sh" --version
 
 printf '\nResults: passed=%d failed=%d\n' "$PASS_COUNT" "$FAIL_COUNT"
 [[ "$FAIL_COUNT" -eq 0 ]]

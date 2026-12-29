@@ -46,7 +46,7 @@ Non-negotiable invariants enforced by configuration validation and runtime check
 ```text
 almalinux-setup/
 ├── setup.sh                         # Main CLI orchestrator
-├── install.sh                       # One-shot installer (no git clone required)
+├── install.sh                       # Ephemeral one-shot runner (no git clone, zero footprint)
 ├── Makefile                         # lint, test, check, dry-run, report, clean
 ├── LICENSE                          # MIT + NO CLAUDE License (MITNC-1.0)
 ├── .gitignore                       # Ignores local.conf, logs, backups, reports
@@ -110,37 +110,32 @@ almalinux-setup/
 
 ## Installation
 
-### Option A: One-shot install without `git clone` (Recommended on fresh servers)
+### Option A: Ephemeral one-shot run without `git clone` or local install (Fastest)
 
-Download `install.sh` to a file first (avoiding raw `curl | bash` so the full script is fetched before execution and interactive TTY prompts remain intact), then run it to install `/opt/almalinux-setup` and `/usr/local/sbin/almalinux-setup`:
-
-```bash
-curl -fsSL --proto '=https' --tlsv1.2 \
-  https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \
-  -o /tmp/almalinux-setup-install.sh \
-&& sudo bash /tmp/almalinux-setup-install.sh
-```
-
-You can also install and launch `setup.sh` in a single command by passing `setup.sh` flags after `--`:
+Runs `setup.sh` directly from a temporary directory and deletes all temporary files when finished (nothing is left behind in `/opt` or `/usr/local`):
 
 ```bash
 curl -fsSL --proto '=https' --tlsv1.2 \
   https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \
-  -o /tmp/almalinux-setup-install.sh \
-&& sudo bash /tmp/almalinux-setup-install.sh -- \
-  --all --server-name stark --ssh-pubkey-file /path/to/lane.pub
+  -o /tmp/almalinux-setup.sh \
+&& sudo bash /tmp/almalinux-setup.sh --all --server-name stark --ssh-pubkey "ssh-ed25519 AAAA..." ; \
+rm -f /tmp/almalinux-setup.sh
 ```
 
-For production reproducibility, pin an immutable tag or commit SHA and verify the tarball digest:
+For production reproducibility, pin a release tag and verify its tarball digest with `--sha256`:
 
 ```bash
-sudo bash /tmp/almalinux-setup-install.sh \
+curl -fsSL --proto '=https' --tlsv1.2 \
+  https://raw.githubusercontent.com/jeremylanes/almalinux-setup/v1.0.0/install.sh \
+  -o /tmp/almalinux-setup.sh \
+&& sudo bash /tmp/almalinux-setup.sh \
   --ref v1.0.0 \
   --sha256 <64-hex-sha256-of-release-tarball> \
-  -- --all --server-name stark --ssh-pubkey-file /path/to/lane.pub
+  --all --server-name stark --ssh-pubkey-file /path/to/lane.pub ; \
+rm -f /tmp/almalinux-setup.sh
 ```
 
-Once installed, run the tool anywhere via `sudo almalinux-setup ...`.
+*(Add `--keep` only if you want to retain `/opt/almalinux-setup` and `/usr/local/sbin/almalinux-setup` on the server afterwards.)*
 
 ### Option B: From a local repository copy
 

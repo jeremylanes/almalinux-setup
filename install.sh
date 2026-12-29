@@ -2,16 +2,20 @@
 # shellcheck shell=bash
 set -Eeuo pipefail
 # =============================================================================
-# install.sh: One-shot bootstrapper for almalinux-setup (no git clone required)
+# install.sh: Ephemeral one-shot runner for almalinux-setup (zero repo install)
 # =============================================================================
-# Recommended usage (downloads full script before executing, keeps TTY intact):
+# Default behavior: downloads the archive into a temporary directory, verifies
+# integrity and Bash syntax, executes setup.sh directly, and removes the
+# temporary files on exit (leaves nothing installed in /opt or /usr/local).
+#
+# Quick one-shot execution on a fresh AlmaLinux 10 server:
 #   curl -fsSL --proto '=https' --tlsv1.2 \
 #     https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \
-#     -o /tmp/almalinux-setup-install.sh \
-#   && sudo bash /tmp/almalinux-setup-install.sh -- --all --server-name stark --ssh-pubkey-file /path/to/lane.pub
+#     -o /tmp/almalinux-setup.sh \
+#   && sudo bash /tmp/almalinux-setup.sh --all --server-name stark --ssh-pubkey "ssh-ed25519 AAAA..." ; \
+#   rm -f /tmp/almalinux-setup.sh
 #
-# For production reproducibility, pin an immutable tag or commit SHA and pass --sha256:
-#   sudo bash /tmp/almalinux-setup-install.sh --ref v1.0.0 --sha256 <64-hex> -- --all ...
+# Pass --keep only if you want to keep /opt/almalinux-setup installed on disk.
 # =============================================================================
 
 _INSTALL_TMP_DIR=""
@@ -27,6 +31,7 @@ main() {
     local repo="jeremylanes/almalinux-setup"
     local ref="main"
     local expected_sha256="${ALMALINUX_SETUP_SHA256:-}"
+    local keep_installed=0
     local install_dir="/opt/almalinux-setup"
     local symlink_path="/usr/local/sbin/almalinux-setup"
     local local_archive=""
@@ -35,31 +40,36 @@ main() {
 
     print_usage() {
         cat <<EOF
-almalinux-setup installer v${version}
+almalinux-setup one-shot runner v${version}
 
-Installs almalinux-setup without requiring git, validates archive integrity and
-Bash syntax, installs to /opt/almalinux-setup, and optionally runs setup.sh.
+Downloads almalinux-setup into a temporary directory, verifies archive syntax
+(and SHA-256 when provided), runs setup.sh directly, and cleans up everything
+on exit. Pass --keep to install permanently into /opt/almalinux-setup.
 
 Usage:
-  sudo bash install.sh [INSTALLER OPTIONS] [-- SETUP.SH OPTIONS...]
+  sudo bash install.sh [RUNNER OPTIONS] [SETUP.SH OPTIONS...]
 
-Installer Options:
+Runner Options:
   --repo <owner/name>   GitHub repository (default: jeremylanes/almalinux-setup)
   --ref <tag|sha|br>    Git tag, commit SHA, or branch (default: main)
   --sha256 <64-hex>     Verify downloaded archive against expected SHA-256 digest
-  --install-dir <dir>   Target installation directory (default: /opt/almalinux-setup)
-  --archive <file.tgz>  Install from a local tarball (offline / testing)
-  --no-symlink          Do not create /usr/local/sbin/almalinux-setup symlink
-  --help, -h            Show this help message
-  --version, -V         Show installer version
+  --keep                Keep files installed in /opt/almalinux-setup after run
+  --install-dir <dir>   Target directory when using --keep (default: /opt/almalinux-setup)
+  --no-symlink          Do not create /usr/local/sbin/almalinux-setup with --keep
+  --archive <file.tgz>  Use a local tarball (offline / testing)
+  --installer-help      Show this runner help message
+  --installer-version   Show runner version
 
-Examples:
-  # Install only (then run: sudo almalinux-setup --all ...)
-  sudo bash install.sh
+All other options (--all, --dry-run, --check, --report, --rollback, --module,
+--server-name, --ssh-pubkey, --ssh-pubkey-file, --non-interactive, --verbose,
+--help, --version) are forwarded directly to setup.sh.
 
-  # Install pinned release with SHA-256 check and run setup immediately
-  sudo bash install.sh --ref v1.0.0 --sha256 <64-hex> -- \\
-    --all --server-name stark --ssh-pubkey-file /root/lane.pub
+Example (configure a fresh server in one shot and leave nothing behind):
+  curl -fsSL --proto '=https' --tlsv1.2 \\
+    https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \\
+    -o /tmp/almalinux-setup.sh \\
+  && sudo bash /tmp/almalinux-setup.sh --all --server-name stark --ssh-pubkey "ssh-ed25519 AAAA..."
+  rm -f /tmp/almalinux-setup.sh
 EOF
     }
 
@@ -67,6 +77,11 @@ EOF
     log_ok()    { printf '[OK   ] %s\n' "$*"; }
     log_warn()  { printf '[WARN ] %s\n' "$*" >&2; }
     log_error() { printf '[ERROR] %s\n' "$*" >&2; }
+
+    if [[ "$#" -eq 0 ]]; then
+        print_usage
+        exit 2
+    fi
 
     while [[ "$#" -gt 0 ]]; do
         case "$1" in
@@ -85,6 +100,10 @@ EOF
                 expected_sha256="${2,,}"
                 shift 2
                 ;;
+            --keep)
+                keep_installed=1
+                shift
+                ;;
             --install-dir)
                 [[ "$#" -ge 2 ]] || { log_error "--install-dir requires a path."; exit 2; }
                 install_dir="$2"
@@ -99,22 +118,22 @@ EOF
                 no_symlink=1
                 shift
                 ;;
-            --help|-h)
+            --installer-help)
                 print_usage
                 exit 0
                 ;;
-            --version|-V)
-                printf 'almalinux-setup-installer %s\n' "$version"
+            --installer-version)
+                printf 'almalinux-setup-runner %s\n' "$version"
                 exit 0
                 ;;
             --)
                 shift
-                setup_args=("$@")
+                setup_args+=("$@")
                 break
                 ;;
             *)
-                log_error "Unknown installer option: '$1'. Pass setup.sh flags after '--'."
-                exit 2
+                setup_args+=("$1")
+                shift
                 ;;
         esac
     done
@@ -132,17 +151,20 @@ EOF
         log_error "Invalid SHA-256 digest (must be 64 lowercase hex characters)."
         exit 5
     fi
-    if [[ "$install_dir" != /* || "$install_dir" == "/" || "$install_dir" == *".."* ]]; then
-        log_error "Unsafe install directory: '${install_dir}'"
-        exit 5
-    fi
-
-    # Require root for default system installation
-    if [[ "$install_dir" == /opt/* || "$no_symlink" -eq 0 ]]; then
-        if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-            log_error "Root privileges required to install into ${install_dir}. Re-run with sudo."
-            exit 3
+    if [[ "$keep_installed" -eq 1 ]]; then
+        if [[ "$install_dir" != /* || "$install_dir" == "/" || "$install_dir" == *".."* ]]; then
+            log_error "Unsafe install directory: '${install_dir}'"
+            exit 5
         fi
+        if [[ "$install_dir" == /opt/* || "$no_symlink" -eq 0 ]]; then
+            if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+                log_error "Root privileges required to install into ${install_dir}. Re-run with sudo."
+                exit 3
+            fi
+        fi
+    elif [[ "${#setup_args[@]}" -eq 0 ]]; then
+        log_error "No setup.sh options provided (e.g., --all, --dry-run, --check, --report). Use --installer-help for usage."
+        exit 2
     fi
 
     local req_cmd
@@ -202,7 +224,7 @@ EOF
     mkdir -p "$extract_dir"
     tar --no-same-owner --no-same-permissions -xzf "$archive_path" --strip-components=1 -C "$extract_dir"
 
-    # Verify expected project structure and Bash syntax BEFORE installing
+    # Verify expected project structure and Bash syntax BEFORE running
     local required_file
     for required_file in setup.sh lib/common.sh lib/logging.sh lib/validation.sh lib/backup.sh config/server.conf; do
         if [[ ! -f "${extract_dir}/${required_file}" ]]; then
@@ -219,67 +241,69 @@ EOF
             exit 5
         fi
     done
+    chmod +x "${extract_dir}/setup.sh" "${extract_dir}/modules/"*.sh
     log_ok "Archive structure and Bash syntax verified."
 
-    # Atomic installation into target directory (preserving any existing config/local.conf)
-    local saved_local_conf=""
-    if [[ -f "${install_dir}/config/local.conf" ]]; then
-        saved_local_conf="${tmp_dir}/local.conf.saved"
-        cp -p "${install_dir}/config/local.conf" "$saved_local_conf"
-        log_info "Preserving existing ${install_dir}/config/local.conf"
-    fi
+    local run_root="$extract_dir"
 
-    local parent_dir
-    parent_dir="$(dirname "$install_dir")"
-    mkdir -p "$parent_dir"
+    if [[ "$keep_installed" -eq 1 ]]; then
+        local saved_local_conf=""
+        if [[ -f "${install_dir}/config/local.conf" ]]; then
+            saved_local_conf="${tmp_dir}/local.conf.saved"
+            cp -p "${install_dir}/config/local.conf" "$saved_local_conf"
+            log_info "Preserving existing ${install_dir}/config/local.conf"
+        fi
 
-    local stage_dir
-    stage_dir="$(mktemp -d "${parent_dir}/.almalinux-setup-install.XXXXXX")"
-    cp -a "${extract_dir}/." "$stage_dir/"
-    if [[ -n "$saved_local_conf" ]]; then
-        cp -p "$saved_local_conf" "${stage_dir}/config/local.conf"
-    fi
+        local parent_dir
+        parent_dir="$(dirname "$install_dir")"
+        mkdir -p "$parent_dir"
 
-    chmod 0750 "$stage_dir"
-    chmod +x "${stage_dir}/setup.sh" "${stage_dir}/modules/"*.sh
-    if [[ -d "${stage_dir}/tests" ]]; then
-        chmod +x "${stage_dir}/tests/"*.sh
-    fi
-    chmod 0644 "${stage_dir}/lib/"*.sh
-    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-        chown -R root:root "$stage_dir"
-    fi
+        local stage_dir
+        stage_dir="$(mktemp -d "${parent_dir}/.almalinux-setup-install.XXXXXX")"
+        cp -a "${extract_dir}/." "$stage_dir/"
+        if [[ -n "$saved_local_conf" ]]; then
+            cp -p "$saved_local_conf" "${stage_dir}/config/local.conf"
+        fi
 
-    if [[ -d "$install_dir" ]]; then
-        local old_dir="${install_dir}.prev.$$"
-        mv "$install_dir" "$old_dir"
-        mv "$stage_dir" "$install_dir"
-        rm -rf "$old_dir"
-    else
-        mv "$stage_dir" "$install_dir"
-    fi
+        chmod 0750 "$stage_dir"
+        chmod +x "${stage_dir}/setup.sh" "${stage_dir}/modules/"*.sh
+        if [[ -d "${stage_dir}/tests" ]]; then
+            chmod +x "${stage_dir}/tests/"*.sh
+        fi
+        chmod 0644 "${stage_dir}/lib/"*.sh
+        if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+            chown -R root:root "$stage_dir"
+        fi
 
-    if [[ "$no_symlink" -eq 0 ]]; then
-        mkdir -p "$(dirname "$symlink_path")"
-        ln -sfn "${install_dir}/setup.sh" "$symlink_path"
-        log_ok "Installed symlink: ${symlink_path} -> ${install_dir}/setup.sh"
-    fi
+        if [[ -d "$install_dir" ]]; then
+            local old_dir="${install_dir}.prev.$$"
+            mv "$install_dir" "$old_dir"
+            mv "$stage_dir" "$install_dir"
+            rm -rf "$old_dir"
+        else
+            mv "$stage_dir" "$install_dir"
+        fi
 
-    log_ok "almalinux-setup installed cleanly to ${install_dir}."
+        if [[ "$no_symlink" -eq 0 ]]; then
+            mkdir -p "$(dirname "$symlink_path")"
+            ln -sfn "${install_dir}/setup.sh" "$symlink_path"
+            log_ok "Installed symlink: ${symlink_path} -> ${install_dir}/setup.sh"
+        fi
+
+        log_ok "almalinux-setup kept in ${install_dir}."
+        run_root="$install_dir"
+    fi
 
     if [[ "${#setup_args[@]}" -gt 0 ]]; then
-        log_info "Launching ${install_dir}/setup.sh ${setup_args[*]}"
-        # If invoked via a pipe without TTY on stdin, reconnect /dev/tty for interactive prompts
+        log_info "Running setup.sh ${setup_args[*]}"
+        local rc=0
+        # Run as child (not exec) so EXIT trap removes _INSTALL_TMP_DIR cleanly
         if [[ ! -t 0 && -r /dev/tty ]]; then
-            exec "${install_dir}/setup.sh" "${setup_args[@]}" </dev/tty
+            "${run_root}/setup.sh" "${setup_args[@]}" </dev/tty || rc=$?
         else
-            exec "${install_dir}/setup.sh" "${setup_args[@]}"
+            "${run_root}/setup.sh" "${setup_args[@]}" || rc=$?
         fi
-    else
-        log_info "Next steps:"
-        log_info "  sudo almalinux-setup --check"
-        log_info "  sudo almalinux-setup --dry-run --server-name stark --ssh-pubkey-file /path/to/lane.pub"
-        log_info "  sudo almalinux-setup --all --server-name stark --ssh-pubkey-file /path/to/lane.pub"
+        exit "$rc"
     fi
 }
 
