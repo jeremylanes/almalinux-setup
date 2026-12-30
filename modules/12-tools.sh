@@ -433,7 +433,7 @@ _install_herdr() {
     local ver_rc=0
     if [[ "${EUID:-$(id -u)}" -eq 0 ]] && command -v runuser >/dev/null 2>&1 && id nobody >/dev/null 2>&1; then
         chmod 0755 "$tmp_dir"
-        runuser -u nobody -- "$bin_file" --version >/dev/null 2>&1 || ver_rc=$?
+        runuser -u nobody -- env HOME="$tmp_dir" "$bin_file" --version >/dev/null 2>&1 || ver_rc=$?
     else
         "$bin_file" --version >/dev/null 2>&1 || ver_rc=$?
     fi

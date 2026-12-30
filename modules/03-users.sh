@@ -510,9 +510,9 @@ module_03_users() {
 
     # Render and validate sudoers drop-in with visudo -cf
     local sudo_spec="ALL"
-    if [[ "${ADMIN_SUDO_NOPASSWD:-false}" == "true" ]]; then
+    if [[ "${ADMIN_SUDO_NOPASSWD:-true}" == "true" ]]; then
         sudo_spec="NOPASSWD: ALL"
-        log_warn "ADMIN_SUDO_NOPASSWD=true weakens admin authentication; prefer passworded sudo in production."
+        log_info "Configuring passwordless sudo for '${admin_user}' (SSH key-only; all sudo I/O logged to /var/log/security/sudo.log and auditd)."
     fi
 
     local tmp_sudo

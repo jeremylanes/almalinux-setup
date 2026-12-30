@@ -268,26 +268,60 @@ firewall_audit_extended_state() {
         _FW_KEPT_LOG+=("direct-rules: none (clean)")
     fi
 
-    # 4. Firewalld policies: inspect custom policies with --info-policy
-    local policies_raw policies=() pol
-    policies_raw="$(firewall-cmd --get-policies 2>/dev/null || true)"
-    if [[ -n "$policies_raw" ]]; then
-        read -r -a policies <<<"$policies_raw"
-        for pol in "${policies[@]}"; do
+    # 4. Firewalld policies: audit ACTIVE policies strictly via --get-active-policies
+    #    (fallback to --info-policy '(active)' check). Disabled built-in policy sets
+    #    shipped by firewalld 2.4+ (e.g., gateway-*) are inactive and not enforced.
+    local active_policies=()
+    local active_pol_raw pline
+    if active_pol_raw="$(firewall-cmd --get-active-policies 2>/dev/null)"; then
+        while IFS= read -r pline; do
+            if [[ "$pline" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+                active_policies+=("$pline")
+            fi
+        done <<<"$active_pol_raw"
+    else
+        local fallback_raw fallback_pols=() fpol fhead
+        fallback_raw="$(firewall-cmd --get-policies 2>/dev/null || true)"
+        if [[ -n "$fallback_raw" ]]; then
+            read -r -a fallback_pols <<<"$fallback_raw"
+            for fpol in "${fallback_pols[@]}"; do
+                [[ -z "$fpol" ]] && continue
+                fhead="$(firewall-cmd --info-policy="$fpol" 2>/dev/null | head -n 1 || true)"
+                if [[ "$fhead" == *"(active)"* ]]; then
+                    active_policies+=("$fpol")
+                fi
+            done
+        fi
+    fi
+
+    local pol
+    for pol in "${active_policies[@]}"; do
+        [[ -z "$pol" ]] && continue
+        case "$pol" in
+            allow-host-ipv6|docker-forwarding)
+                _FW_KEPT_LOG+=("firewalld active policy (system/docker): ${pol}")
+                ;;
+            *)
+                local pol_info pol_summary
+                pol_info="$(firewall-cmd --info-policy="$pol" 2>/dev/null || true)"
+                pol_summary="$(printf '%s\n' "$pol_info" | awk -F': ' '/target:|ingress-zones:|egress-zones:|services:|ports:|rich rules:/ && $2 != "" { printf "%s=%s ", $1, $2 }' | sed 's/[[:space:]]\+/ /g; s/ $//' || true)"
+                log_error "Custom active firewalld policy '${pol}' detected (${pol_summary:-details unavailable}); not reconciled with target allowlist."
+                _FW_CONTROLLED_LOG+=("firewalld active policy (unreconciled): ${pol} [${pol_summary:-no details}]")
+                _FW_AUDIT_BLOCKERS+=("Custom active firewalld policy '${pol}' (${pol_summary:-uninspected}) may permit traffic outside '${default_zone}'.")
+                ;;
+        esac
+    done
+
+    # Record inactive/disabled policies transparently (never treated as active bypasses)
+    local all_pol_raw all_pols=()
+    all_pol_raw="$(firewall-cmd --get-policies 2>/dev/null || true)"
+    if [[ -n "$all_pol_raw" ]]; then
+        read -r -a all_pols <<<"$all_pol_raw"
+        for pol in "${all_pols[@]}"; do
             [[ -z "$pol" ]] && continue
-            case "$pol" in
-                allow-host-ipv6|docker-forwarding)
-                    _FW_KEPT_LOG+=("firewalld policy (system/docker): ${pol}")
-                    ;;
-                *)
-                    local pol_info pol_summary
-                    pol_info="$(firewall-cmd --info-policy="$pol" 2>/dev/null || true)"
-                    pol_summary="$(printf '%s\n' "$pol_info" | awk -F': ' '/target:|ingress-zones:|egress-zones:|services:|ports:|rich rules:/ && $2 != "" { printf "%s=%s ", $1, $2 }' | sed 's/[[:space:]]\+/ /g; s/ $//' || true)"
-                    log_error "Custom firewalld policy '${pol}' detected (${pol_summary:-details unavailable}); not reconciled with target allowlist."
-                    _FW_CONTROLLED_LOG+=("firewalld policy (unreconciled): ${pol} [${pol_summary:-no details}]")
-                    _FW_AUDIT_BLOCKERS+=("Custom firewalld policy '${pol}' (${pol_summary:-uninspected}) may permit traffic outside '${default_zone}'.")
-                    ;;
-            esac
+            if ! _in_list "$pol" "${active_policies[@]}"; then
+                _FW_KEPT_LOG+=("firewalld policy inactive/disabled: ${pol}")
+            fi
         done
     fi
 

@@ -117,6 +117,7 @@ for a in "$@"; do
         --get-zones) action="get-zones" ;;
         --get-active-zones) action="get-active-zones" ;;
         --get-policies) action="get-policies" ;;
+        --get-active-policies) action="get-active-policies" ;;
         --info-policy=*) action="info-policy"; arg="${a#*=}" ;;
         --get-all-rules) action="direct-rules" ;;
         --query-masquerade) action="query-masquerade" ;;
@@ -165,10 +166,17 @@ case "$action" in
         printf 'public\n  interfaces: eth0\ntrusted\n  sources: 198.51.100.0/24\ndocker\n  interfaces: docker0\n'
         ;;
     get-policies)
-        printf 'allow-host-ipv6 docker-forwarding custom-allow\n'
+        printf 'allow-host-ipv6 docker-forwarding gateway-dmz-to-HOST gateway-lan-to-HOST gateway-lan-to-work gateway-lan-to-world gateway-world-to-HOST custom-allow\n'
+        ;;
+    get-active-policies)
+        printf 'allow-host-ipv6\n  ingress-zones: ANY\n  egress-zones: HOST\ncustom-allow\n  ingress-zones: ANY\n  egress-zones: HOST\n'
         ;;
     info-policy)
-        printf '%s (active)\n  target: ACCEPT\n  ingress-zones: ANY\n  egress-zones: HOST\n  services: http\n' "$arg"
+        if [[ "$arg" == gateway-* ]]; then
+            printf '%s\n  target: CONTINUE\n  ingress-zones: external public\n  egress-zones: HOST\n  services: dhcpv6-client\n' "$arg"
+        else
+            printf '%s (active)\n  target: ACCEPT\n  ingress-zones: ANY\n  egress-zones: HOST\n  services: http\n' "$arg"
+        fi
         ;;
     query-service) grep -Fxq "$arg" "$sf" ;;
     add-service) grep -Fxq "$arg" "$sf" || printf '%s\n' "$arg" >>"$sf" ;;
@@ -210,7 +218,10 @@ assert_ok "firewall audit recorded permanent rich-rule limitation" grep -Fq "Per
 assert_ok "firewall audit recorded source-based zone precedence limitation" grep -Fq "Source bindings in zone 'trusted'" <<<"${_FW_LIMITATIONS_LOG[*]}"
 assert_ok "firewall audit recorded permanent non-default zone source binding" grep -Fq "Permanent zone 'trusted' source bindings" <<<"${_FW_LIMITATIONS_LOG[*]}"
 assert_ok "firewall audit recorded blocking finding for non-default active zone 'trusted'" grep -Fq "Active non-default zone 'trusted'" <<<"${_FW_AUDIT_BLOCKERS[*]}"
-assert_ok "firewall audit inspected custom policy 'custom-allow' and flagged blocker" grep -Fq "Custom firewalld policy 'custom-allow'" <<<"${_FW_AUDIT_BLOCKERS[*]}"
+assert_ok "firewall audit inspected active custom policy 'custom-allow' and flagged blocker" grep -Fq "Custom active firewalld policy 'custom-allow'" <<<"${_FW_AUDIT_BLOCKERS[*]}"
+assert_fail "firewall audit ignores disabled firewalld 2.4 gateway-* policies as blockers" grep -Fq "gateway-world-to-HOST" <<<"${_FW_AUDIT_BLOCKERS[*]}"
+assert_fail "firewall audit ignores disabled firewalld 2.4 gateway-dmz-to-HOST as blocker" grep -Fq "gateway-dmz-to-HOST" <<<"${_FW_AUDIT_BLOCKERS[*]}"
+assert_ok "firewall audit records inactive gateway policy transparently in kept log" grep -Fq "inactive/disabled: gateway-world-to-HOST" <<<"${_FW_KEPT_LOG[*]}"
 assert_ok "firewall audit recorded blocker for unpruned permanent permissive rich-rule" grep -Fq "Permanent permissive rich-rule in zone 'public'" <<<"${_FW_AUDIT_BLOCKERS[*]}"
 
 # Test nftables audit: Docker 28+ raw tables allowed under Docker/compat, rogue tables fail closed
