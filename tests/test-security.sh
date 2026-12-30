@@ -362,6 +362,7 @@ assert_ok "verify_admin_key_alg_permitted accepts sk-ssh-ed25519@openssh.com wit
 assert_ok "verify_admin_key_alg_permitted accepts ssh-rsa via rsa-sha2-512" verify_admin_key_alg_permitted "$AK_RSA" "$NARROW_PUBKEY_ALGS"
 assert_fail "verify_admin_key_alg_permitted blocks ecdsa lockout when missing from PubkeyAcceptedAlgorithms" verify_admin_key_alg_permitted "$AK_ECDSA" "$NARROW_PUBKEY_ALGS"
 assert_fail "verify_admin_key_alg_permitted blocks FIDO2 sk-* lockout when missing from PubkeyAcceptedAlgorithms" verify_admin_key_alg_permitted "$AK_SK" "$NARROW_PUBKEY_ALGS"
+assert_fail "modules/04-ssh.sh does not block setup mid-run with an interactive SSH confirmation prompt" grep -Fq "confirm_action" "${SCRIPT_DIR}/modules/04-ssh.sh"
 
 printf '\n=== 4. Automatic Rollback on Simulated Module Failure ===\n'
 RB_TARGET="${TMP_DIR}/rb-existing.conf"

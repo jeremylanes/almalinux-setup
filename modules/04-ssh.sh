@@ -401,25 +401,8 @@ module_04_ssh() {
     fi
     log_ok "Verified sshd systemd service is active."
 
-    log_warn "MANDATORY INDEPENDENT SSH TEST: Keep this session open and test from an EXTERNAL machine:"
-    log_warn "  1. ssh -v -p ${ssh_port} ${ADMIN_USER:-lane}@<server-ip>                         (must succeed)"
-    log_warn "  2. ssh -o PubkeyAuthentication=no -p ${ssh_port} ${ADMIN_USER:-lane}@<server-ip> (must fail)"
-    log_warn "  3. ssh -p ${ssh_port} root@<server-ip>                                           (must fail)"
-
-    local ext_marker="/var/log/security/ssh-external-verified"
-    rm -f "$ext_marker" 2>/dev/null || true
-    if [[ "${NON_INTERACTIVE:-0}" -eq 0 && -t 0 ]]; then
-        if confirm_action "Have you verified a NEW independent SSH login as '${ADMIN_USER:-lane}' from another terminal?" "false"; then
-            mkdir -p /var/log/security
-            printf 'verified_utc=%s user=%s port=%s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "${ADMIN_USER:-lane}" "${ssh_port}" >"$ext_marker"
-            chmod 0640 "$ext_marker"
-            log_ok "Independent external SSH validation confirmed by operator."
-        else
-            log_warn "VALIDATION SSH EXTERNE REQUISE: external SSH check NOT confirmed. Keep this session open or run: sudo ./setup.sh --rollback"
-        fi
-    else
-        log_warn "VALIDATION SSH EXTERNE REQUISE: non-interactive mode cannot verify a new SSH login from an external host automatically."
-    fi
+    rm -f /var/log/security/ssh-external-verified 2>/dev/null || true
+    log_info "Reminder: keep this session open until setup finishes, then verify SSH login as '${ADMIN_USER:-lane}' (port ${ssh_port}) from a second terminal."
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
