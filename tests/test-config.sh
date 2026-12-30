@@ -70,6 +70,9 @@ done
 printf '\n=== 2. Configuration Static Validation & Invariants ===\n'
 assert_ok "load_configs on default config/" load_configs "${SCRIPT_DIR}/config"
 assert_eq "ADMIN_SUDO_NOPASSWD defaults to true (passwordless key-only admin workflow)" "true" "${ADMIN_SUDO_NOPASSWD:-}"
+assert_eq "NEOVIM_INSTALL_OFFICIAL defaults to true" "true" "${NEOVIM_INSTALL_OFFICIAL:-}"
+assert_eq "NEOVIM_VERSION targets v0.13.0" "v0.13.0" "${NEOVIM_VERSION:-}"
+assert_eq "ENABLE_LAZYVIM defaults to true" "true" "${ENABLE_LAZYVIM:-}"
 assert_ok "SSH_PREFERRED_PUBKEY_ALGS includes ssh-ed25519, ecdsa, and sk-ssh-ed25519" \
     bash -c "[[ '${SSH_PREFERRED_PUBKEY_ALGS:-}' == *'ssh-ed25519'* && '${SSH_PREFERRED_PUBKEY_ALGS:-}' == *'ecdsa-sha2-nistp256'* && '${SSH_PREFERRED_PUBKEY_ALGS:-}' == *'sk-ssh-ed25519@openssh.com'* ]]"
 assert_ok "modules/01-system.sh explicitly installs sudo in core_pkgs" \
@@ -161,6 +164,28 @@ assert_fail "reject invalid SERVER_DOMAIN" bash -c "
     source '${SCRIPT_DIR}/lib/common.sh'
     load_configs '${SCRIPT_DIR}/config'
     SERVER_DOMAIN='BAD_DOMAIN!'
+    validate_all_configs
+"
+
+# Negative test: reject invalid NEOVIM_VERSION
+assert_fail "reject invalid NEOVIM_VERSION" bash -c "
+    source '${SCRIPT_DIR}/lib/logging.sh'
+    source '${SCRIPT_DIR}/lib/validation.sh'
+    source '${SCRIPT_DIR}/lib/backup.sh'
+    source '${SCRIPT_DIR}/lib/common.sh'
+    load_configs '${SCRIPT_DIR}/config'
+    NEOVIM_VERSION='not-a-semver'
+    validate_all_configs
+"
+
+# Negative test: reject malformed NEOVIM_SHA256_X86_64
+assert_fail "reject malformed NEOVIM_SHA256_X86_64" bash -c "
+    source '${SCRIPT_DIR}/lib/logging.sh'
+    source '${SCRIPT_DIR}/lib/validation.sh'
+    source '${SCRIPT_DIR}/lib/backup.sh'
+    source '${SCRIPT_DIR}/lib/common.sh'
+    load_configs '${SCRIPT_DIR}/config'
+    NEOVIM_SHA256_X86_64='short-hash'
     validate_all_configs
 "
 

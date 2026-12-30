@@ -96,7 +96,7 @@ resolve_module_id() {
         audit|auditd) input="audit" ;;
         log|logs|logging|journald|rsyslog) input="logging" ;;
         update|updates|dnf-automatic) input="updates" ;;
-        tool|tools|herdr|fish) input="tools" ;;
+        tool|tools|herdr|fish|nvim|neovim|lazyvim) input="tools" ;;
         sysctl|kernel) input="sysctl" ;;
         valid|validate|validation|report) input="validation" ;;
     esac

@@ -288,6 +288,31 @@ validate_all_configs() {
         errors=1
     fi
 
+    if ! validate_bool "${NEOVIM_INSTALL_OFFICIAL:-true}"; then
+        log_error "NEOVIM_INSTALL_OFFICIAL must be 'true' or 'false'."
+        errors=1
+    fi
+
+    if ! validate_bool "${ENABLE_LAZYVIM:-true}"; then
+        log_error "ENABLE_LAZYVIM must be 'true' or 'false'."
+        errors=1
+    fi
+
+    if [[ "${NEOVIM_INSTALL_OFFICIAL:-true}" == "true" ]]; then
+        if [[ ! "${NEOVIM_VERSION:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            log_error "Invalid NEOVIM_VERSION '${NEOVIM_VERSION:-}' (expected semantic tag like v0.13.0)."
+            errors=1
+        fi
+        if [[ -n "${NEOVIM_SHA256_X86_64:-}" && ! "${NEOVIM_SHA256_X86_64,,}" =~ ^[0-9a-f]{64}$ ]]; then
+            log_error "Invalid NEOVIM_SHA256_X86_64 (expected 64 lowercase hex characters)."
+            errors=1
+        fi
+        if [[ -n "${NEOVIM_SHA256_ARM64:-}" && ! "${NEOVIM_SHA256_ARM64,,}" =~ ^[0-9a-f]{64}$ ]]; then
+            log_error "Invalid NEOVIM_SHA256_ARM64 (expected 64 lowercase hex characters)."
+            errors=1
+        fi
+    fi
+
     case "${FIREWALL_ZONE_TARGET:-default}" in
         default|DROP) ;;
         *)

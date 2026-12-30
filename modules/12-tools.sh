@@ -23,6 +23,22 @@ validate_herdr_release_metadata() {
     return 0
 }
 
+# Pure validator for Neovim official release origin & SHA-256 (exported for tests).
+validate_neovim_release_metadata() {
+    local tarball_url="$1"
+    local expected_sha="${2,,}"
+
+    if [[ ! "$tarball_url" =~ ^https://github\.com/neovim/neovim/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/nvim-linux-(x86_64|arm64)\.tar\.gz$ ]]; then
+        log_error "Rejected unexpected Neovim download URL: ${tarball_url}"
+        return 1
+    fi
+    if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        log_error "Missing or invalid Neovim SHA-256 checksum ('${expected_sha}'). Refusing unverified release."
+        return 1
+    fi
+    return 0
+}
+
 # Verify a downloaded binary against an expected SHA-256 digest (exported for tests).
 verify_binary_sha256() {
     local file_path="$1"
@@ -448,12 +464,195 @@ _install_herdr() {
     log_ok "Herdr v${resolved_ver} installed to ${target_bin}."
 }
 
+# Install official Neovim release tarball (SHA-256 verified) under /opt/nvim
+# and expose /usr/local/bin/nvim so LazyVim (>= 0.11.2) runs identically to local.
+_install_neovim_official() {
+    if [[ "${NEOVIM_INSTALL_OFFICIAL:-true}" != "true" ]]; then
+        return 0
+    fi
+
+    local req_ver="${NEOVIM_VERSION:-v0.13.0}"
+    local raw_arch nvim_arch expected_sha=""
+    raw_arch="$(uname -m)"
+    case "$raw_arch" in
+        x86_64|amd64)
+            nvim_arch="x86_64"
+            expected_sha="${NEOVIM_SHA256_X86_64:-}"
+            ;;
+        aarch64|arm64)
+            nvim_arch="arm64"
+            expected_sha="${NEOVIM_SHA256_ARM64:-}"
+            ;;
+        *)
+            log_error "Official Neovim release tarball is not configured for architecture '${raw_arch}'."
+            return "$EXIT_PREREQ"
+            ;;
+    esac
+
+    local target_link="/usr/local/bin/nvim"
+    local target_dir="/opt/nvim"
+    if [[ -x "${target_dir}/bin/nvim" && -L "$target_link" ]]; then
+        local installed_ver
+        installed_ver="$("${target_dir}/bin/nvim" --version 2>/dev/null | head -n 1 || true)"
+        if [[ "$installed_ver" == *"${req_ver}"* ]]; then
+            log_ok "Official Neovim ${req_ver} already installed (${installed_ver})."
+            return 0
+        fi
+    fi
+
+    local tarball_url="https://github.com/neovim/neovim/releases/download/${req_ver}/nvim-linux-${nvim_arch}.tar.gz"
+    expected_sha="${expected_sha,,}"
+    if ! validate_neovim_release_metadata "$tarball_url" "$expected_sha"; then
+        return "$EXIT_VALIDATION"
+    fi
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        log_dryrun "Would download official Neovim ${req_ver} (${nvim_arch}), verify SHA-256, install to ${target_dir}, and symlink ${target_link}."
+        return 0
+    fi
+
+    require_cmd curl tar sha256sum || return "$EXIT_PREREQ"
+
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+    register_temp_path "$tmp_dir"
+    local tarball_path="${tmp_dir}/nvim-linux-${nvim_arch}.tar.gz"
+
+    log_info "Downloading official Neovim ${req_ver} (${nvim_arch})..."
+    if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 180 \
+        -o "$tarball_path" "$tarball_url"; then
+        log_error "Failed to download Neovim from ${tarball_url}."
+        return 1
+    fi
+
+    if ! verify_binary_sha256 "$tarball_path" "$expected_sha"; then
+        return "$EXIT_VALIDATION"
+    fi
+    log_ok "SHA-256 checksum verified for Neovim ${req_ver} (${nvim_arch})."
+
+    local stage_dir
+    stage_dir="$(mktemp -d "/opt/.nvim-install.XXXXXX")"
+    register_temp_path "$stage_dir"
+    tar --no-same-owner -xzf "$tarball_path" --strip-components=1 -C "$stage_dir"
+    chmod -R a+rX "$stage_dir"
+    chmod 0755 "$stage_dir" "${stage_dir}/bin/nvim"
+    chown -R root:root "$stage_dir"
+
+    # Smoke-test extracted binary as unprivileged user 'nobody' when root
+    local ver_rc=0
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]] && command -v runuser >/dev/null 2>&1 && id nobody >/dev/null 2>&1; then
+        runuser -u nobody -- env HOME="$tmp_dir" "${stage_dir}/bin/nvim" --version >/dev/null 2>&1 || ver_rc=$?
+    else
+        "${stage_dir}/bin/nvim" --version >/dev/null 2>&1 || ver_rc=$?
+    fi
+    if [[ "$ver_rc" -ne 0 ]]; then
+        log_error "Extracted Neovim binary failed execution check (--version)."
+        return "$EXIT_VALIDATION"
+    fi
+
+    if [[ -d "$target_dir" ]]; then
+        local old_dir="${target_dir}.prev.$$"
+        mv "$target_dir" "$old_dir"
+        mv "$stage_dir" "$target_dir"
+        rm -rf "$old_dir"
+    else
+        mv "$stage_dir" "$target_dir"
+    fi
+
+    mkdir -p /usr/local/bin
+    ln -sfn "${target_dir}/bin/nvim" "$target_link"
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -RF "$target_dir" "$target_link" >/dev/null 2>&1 || true
+    fi
+    if declare -f record_operation >/dev/null 2>&1; then
+        record_operation "tool" "partial" "Installed official Neovim ${req_ver} to ${target_dir} (${target_link})"
+    fi
+    log_ok "Official Neovim ${req_ver} installed to ${target_dir} (${target_link})."
+}
+
+# Deploy LazyVim starter + snacks picker configuration into ~/.config/nvim/ for
+# ADMIN_USER while preserving any pre-existing custom user init.lua.
+# Exported for unit testing.
+deploy_lazyvim_user_config() {
+    local admin_user="$1"
+    local home_dir="${2:-/home/${admin_user}}"
+
+    local cfg_root="${home_dir}/.config"
+    local nvim_dir="${cfg_root}/nvim"
+    local lua_cfg="${nvim_dir}/lua/config"
+    local lua_plug="${nvim_dir}/lua/plugins"
+
+    mkdir -p "$cfg_root" "$nvim_dir" "$lua_cfg" "$lua_plug"
+    chmod 0750 "$cfg_root"
+    chmod 0700 "$nvim_dir" "${nvim_dir}/lua" "$lua_cfg" "$lua_plug"
+    chown "${admin_user}:${admin_user}" "$cfg_root" "$nvim_dir" "${nvim_dir}/lua" "$lua_cfg" "$lua_plug"
+
+    local user_init="${nvim_dir}/init.lua"
+    if [[ -f "$user_init" ]] && ! grep -q -- '-- Managed by almalinux-setup' "$user_init"; then
+        backup_file "$user_init"
+        chmod 0600 "$user_init"
+        chown "${admin_user}:${admin_user}" "$user_init"
+        log_info "Preserved pre-existing custom ${user_init} (backed up; skipping LazyVim overwrite)."
+        return 0
+    fi
+
+    local tmp_f
+    tmp_f="$(mktemp)"
+    register_temp_path "$tmp_f"
+
+    render_template "${_SCRIPT_ROOT_12}/templates/nvim-init.lua" "$tmp_f" "ADMIN_USER=${admin_user}"
+    write_file_atomic "$tmp_f" "$user_init" 0600 "${admin_user}:${admin_user}"
+
+    write_file_atomic "${_SCRIPT_ROOT_12}/templates/nvim-lazy.lua" "${lua_cfg}/lazy.lua" 0600 "${admin_user}:${admin_user}"
+    write_file_atomic "${_SCRIPT_ROOT_12}/templates/nvim-options.lua" "${lua_cfg}/options.lua" 0600 "${admin_user}:${admin_user}"
+    write_file_atomic "${_SCRIPT_ROOT_12}/templates/nvim-keymaps.lua" "${lua_cfg}/keymaps.lua" 0600 "${admin_user}:${admin_user}"
+    write_file_atomic "${_SCRIPT_ROOT_12}/templates/nvim-autocmds.lua" "${lua_cfg}/autocmds.lua" 0600 "${admin_user}:${admin_user}"
+    write_file_atomic "${_SCRIPT_ROOT_12}/templates/nvim-plugins-snacks.lua" "${lua_plug}/snacks.lua" 0600 "${admin_user}:${admin_user}"
+
+    rm -f "$tmp_f"
+}
+
+# Configure LazyVim for ADMIN_USER only (never root) and pre-sync plugins as
+# ADMIN_USER so the first interactive launch matches the local workstation.
+_configure_lazyvim_for_admin() {
+    if [[ "${ENABLE_LAZYVIM:-true}" != "true" ]]; then
+        log_info "LazyVim setup disabled (ENABLE_LAZYVIM=false)."
+        return 0
+    fi
+
+    local admin_user="${ADMIN_USER:-lane}"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        log_dryrun "Would deploy LazyVim config to /home/${admin_user}/.config/nvim/ and pre-sync plugins as '${admin_user}'."
+        return 0
+    fi
+
+    if ! id "$admin_user" >/dev/null 2>&1; then
+        log_warn "Admin user '${admin_user}' does not exist yet; skipping LazyVim configuration."
+        return 0
+    fi
+
+    deploy_lazyvim_user_config "$admin_user" "/home/${admin_user}"
+
+    local nvim_dir="/home/${admin_user}/.config/nvim"
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -RF "$nvim_dir" >/dev/null 2>&1 || true
+    fi
+
+    if command -v nvim >/dev/null 2>&1; then
+        log_info "Pre-syncing LazyVim plugins for '${admin_user}' (running unprivileged, never as root)..."
+        if su -s /bin/bash "$admin_user" -c 'PATH="/usr/local/bin:/usr/bin:/bin:$PATH" timeout 180 nvim --headless "+Lazy! sync" +qa' >/dev/null 2>&1; then
+            log_ok "LazyVim plugins synced for '${admin_user}'."
+        else
+            log_warn "LazyVim headless plugin sync did not complete immediately; plugins will finish installing on first 'nvim' launch."
+        fi
+    fi
+}
+
 module_12_tools() {
-    log_section "Module 12: System Tools, Herdr & Fish Shell"
+    log_section "Module 12: System Tools, Neovim/LazyVim, Herdr & Fish Shell"
 
     # Explicitly excludes htop, tmux, and zellij per project requirements.
     local requested_pkgs=(
-        neovim
         bat
         btop
         git
@@ -477,6 +676,14 @@ module_12_tools() {
         iproute
         iputils
     )
+
+    if [[ "${NEOVIM_INSTALL_OFFICIAL:-true}" != "true" ]]; then
+        requested_pkgs+=(neovim)
+    fi
+
+    if [[ "${ENABLE_LAZYVIM:-true}" == "true" ]]; then
+        requested_pkgs+=(gcc)
+    fi
 
     if [[ "${ENABLE_FISH_SHELL:-true}" == "true" ]]; then
         requested_pkgs+=(fish)
@@ -510,6 +717,8 @@ module_12_tools() {
         fi
     fi
 
+    _install_neovim_official
+    _configure_lazyvim_for_admin
     _install_herdr
     _configure_fish_for_admin
 

@@ -431,6 +431,34 @@ assert_fail "reject malformed SHA-256 digest" validate_herdr_release_metadata "h
 assert_ok "verify_binary_sha256 passes on matching payload" verify_binary_sha256 "$GOOD_BIN" "$GOOD_SHA"
 assert_fail "verify_binary_sha256 rejects tampered payload" verify_binary_sha256 "$GOOD_BIN" "$BAD_SHA"
 
+# Official Neovim release origin/SHA-256 & LazyVim modular deployment guards
+assert_ok "validate_neovim_release_metadata accepts official Neovim v0.13.0 x86_64 tarball" \
+    validate_neovim_release_metadata "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-x86_64.tar.gz" "$GOOD_SHA"
+assert_ok "validate_neovim_release_metadata accepts official Neovim v0.13.0 arm64 tarball" \
+    validate_neovim_release_metadata "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-arm64.tar.gz" "$GOOD_SHA"
+assert_fail "validate_neovim_release_metadata rejects untrusted download domain" \
+    validate_neovim_release_metadata "https://evil.example/nvim-linux-x86_64.tar.gz" "$GOOD_SHA"
+assert_fail "validate_neovim_release_metadata rejects invalid SHA-256" \
+    validate_neovim_release_metadata "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-x86_64.tar.gz" "bad-sha"
+
+NVIM_HOME="${TMP_DIR}/nvim-home"
+mkdir -p "$NVIM_HOME"
+BACKUP_SESSION_DIR=""
+init_backup_session
+assert_ok "deploy_lazyvim_user_config deploys LazyVim files cleanly" deploy_lazyvim_user_config "lane" "$NVIM_HOME"
+assert_eq "nvim config dir mode is 700" "700" "$(stat -c '%a' "${NVIM_HOME}/.config/nvim")"
+assert_eq "nvim init.lua mode is 600" "600" "$(stat -c '%a' "${NVIM_HOME}/.config/nvim/init.lua")"
+assert_ok "nvim init.lua loads config.lazy" grep -Fq 'require("config.lazy")' "${NVIM_HOME}/.config/nvim/init.lua"
+assert_ok "nvim lazy.lua configures LazyVim and tokyonight" grep -Fq 'LazyVim/LazyVim' "${NVIM_HOME}/.config/nvim/lua/config/lazy.lua"
+assert_ok "nvim snacks.lua configures hidden/ignored picker" grep -Fq 'folke/snacks.nvim' "${NVIM_HOME}/.config/nvim/lua/plugins/snacks.lua"
+
+CUSTOM_NVIM_HOME="${TMP_DIR}/custom-nvim-home"
+mkdir -p "${CUSTOM_NVIM_HOME}/.config/nvim"
+printf -- '-- user custom init\nvim.opt.number = true\n' >"${CUSTOM_NVIM_HOME}/.config/nvim/init.lua"
+chmod 0600 "${CUSTOM_NVIM_HOME}/.config/nvim/init.lua"
+assert_ok "deploy_lazyvim_user_config preserves pre-existing custom init.lua" deploy_lazyvim_user_config "lane" "$CUSTOM_NVIM_HOME"
+assert_ok "pre-existing custom init.lua content kept intact" grep -Fq 'user custom init' "${CUSTOM_NVIM_HOME}/.config/nvim/init.lua"
+
 printf '\n=== 7. Docker TCP Exposure & Default Firewall Backend Checks ===\n'
 # shellcheck source=../modules/13-containers.sh
 source "${SCRIPT_DIR}/modules/13-containers.sh"

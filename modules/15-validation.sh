@@ -271,7 +271,22 @@ module_15_validation() {
     # --- Tools ---
     printf '\nTools\n'
     local herdr_bin="${HERDR_INSTALL_DIR:-/usr/local/bin}/herdr"
-    if command -v nvim >/dev/null 2>&1; then _report_line OK "Neovim"; else _report_line FAIL "Neovim" "not installed"; fi
+    if command -v nvim >/dev/null 2>&1; then
+        _report_line OK "Neovim" "$(nvim --version 2>/dev/null | head -n 1 || echo 'installed')"
+    else
+        _report_line FAIL "Neovim" "not installed"
+    fi
+    if [[ "${ENABLE_LAZYVIM:-true}" == "true" ]]; then
+        if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+            if [[ -f "/home/${admin_user}/.config/nvim/init.lua" && -f "/home/${admin_user}/.config/nvim/lua/config/lazy.lua" ]]; then
+                _report_line OK "LazyVim (${admin_user})" "/home/${admin_user}/.config/nvim"
+            else
+                _report_line FAIL "LazyVim (${admin_user})" "missing config in /home/${admin_user}/.config/nvim"
+            fi
+        else
+            _report_line SKIP "LazyVim (${admin_user})" "requires root to inspect user config"
+        fi
+    fi
     if command -v bat >/dev/null 2>&1; then _report_line OK "Bat"; else _report_line FAIL "Bat" "not installed"; fi
     if [[ -x "$herdr_bin" ]] || command -v herdr >/dev/null 2>&1; then _report_line OK "Herdr"; else _report_line FAIL "Herdr" "not installed"; fi
     if command -v btop >/dev/null 2>&1; then _report_line OK "Btop"; else _report_line FAIL "Btop" "not installed"; fi
