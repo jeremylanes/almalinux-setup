@@ -6,33 +6,28 @@ Idempotent, auditable, ephemeral one-shot execution with pre-change backups, ope
 
 ---
 
-## Quick Start (Pinned & Verified One-Shot, Zero Footprint)
+## Quick Start (Plug-and-Play One-Shot, Zero Footprint)
 
-Production execution enforces a pinned tag/commit SHA and SHA-256 verification by default (downloads to a temp directory, verifies SHA-256 and Bash syntax, runs `setup.sh`, and cleans up on exit):
+Downloads to a temporary directory over HTTPS, validates Bash syntax, runs `setup.sh` interactively, and cleans up on exit:
 
 ```bash
 curl -fsSL --proto '=https' --tlsv1.2 \
-  https://raw.githubusercontent.com/jeremylanes/almalinux-setup/<tag-or-sha>/install.sh \
+  https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \
   -o /tmp/almalinux-setup.sh \
-&& sudo bash /tmp/almalinux-setup.sh --ref <tag-or-sha> --sha256 <64-hex> ; \
+&& sudo bash /tmp/almalinux-setup.sh ; \
 rm -f /tmp/almalinux-setup.sh
 ```
 
 Non-interactive automation:
 
 ```bash
-sudo bash /tmp/almalinux-setup.sh --ref <tag-or-sha> --sha256 <64-hex> \
-  --all --non-interactive --server-name stark --ssh-pubkey-file /path/to/lane.pub
+sudo bash /tmp/almalinux-setup.sh --all --non-interactive --server-name stark --ssh-pubkey-file /path/to/lane.pub
 ```
 
-Development / mutable `main` branch (explicit opt-in required; never silent):
+Optional strict pinning (commit SHA or tag + SHA-256 check):
 
 ```bash
-curl -fsSL --proto '=https' --tlsv1.2 \
-  https://raw.githubusercontent.com/jeremylanes/almalinux-setup/main/install.sh \
-  -o /tmp/almalinux-setup.sh \
-&& sudo bash /tmp/almalinux-setup.sh --allow-unverified ; \
-rm -f /tmp/almalinux-setup.sh
+sudo bash /tmp/almalinux-setup.sh --strict --ref <commit-sha-or-tag> --sha256 <64-hex>
 ```
 
 ---

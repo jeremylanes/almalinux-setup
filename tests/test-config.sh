@@ -74,8 +74,8 @@ assert_ok "SSH_PREFERRED_PUBKEY_ALGS includes ssh-ed25519, ecdsa, and sk-ssh-ed2
     bash -c "[[ '${SSH_PREFERRED_PUBKEY_ALGS:-}' == *'ssh-ed25519'* && '${SSH_PREFERRED_PUBKEY_ALGS:-}' == *'ecdsa-sha2-nistp256'* && '${SSH_PREFERRED_PUBKEY_ALGS:-}' == *'sk-ssh-ed25519@openssh.com'* ]]"
 assert_ok "modules/01-system.sh explicitly installs sudo in core_pkgs" \
     grep -Eq '^[[:space:]]+sudo$' "${SCRIPT_DIR}/modules/01-system.sh"
-assert_ok "install.sh header quick-start documents pinned --ref and --sha256" \
-    bash -c "head -n 25 '${SCRIPT_DIR}/install.sh' | grep -Fq -- '--ref' && head -n 25 '${SCRIPT_DIR}/install.sh' | grep -Fq -- '--sha256'"
+assert_ok "install.sh header quick-start is plug-and-play without placeholders" \
+    bash -c "head -n 20 '${SCRIPT_DIR}/install.sh' | grep -Fq 'main/install.sh' && ! head -n 20 '${SCRIPT_DIR}/install.sh' | grep -Fq '<tag-or-sha>'"
 
 # Negative test: reject command substitution in config file
 BAD_CONF="${TMP_TEST_DIR}/bad-exec.conf"
@@ -314,11 +314,13 @@ BAD_TEST_SHA="0000000000000000000000000000000000000000000000000000000000000000"
 
 assert_fail "install.sh aborts on SHA-256 mismatch" \
     "${SCRIPT_DIR}/install.sh" --archive "$TEST_TARBALL" --sha256 "$BAD_TEST_SHA" --version
-assert_fail "install.sh fails closed when --sha256 omitted without --allow-unverified" \
+assert_ok "install.sh works plug-and-play without --sha256 by default" \
     "${SCRIPT_DIR}/install.sh" --archive "$TEST_TARBALL" --version
-assert_fail "install.sh fails closed on mutable --ref main without --allow-unverified" \
-    "${SCRIPT_DIR}/install.sh" --ref main --sha256 "$TEST_SHA" --version
-assert_ok "install.sh allows explicit --allow-unverified opt-in for dev/testing" \
+assert_fail "install.sh --strict fails closed when --sha256 omitted" \
+    "${SCRIPT_DIR}/install.sh" --strict --archive "$TEST_TARBALL" --version
+assert_fail "install.sh --strict fails closed on mutable --ref main" \
+    "${SCRIPT_DIR}/install.sh" --strict --ref main --sha256 "$TEST_SHA" --version
+assert_ok "install.sh keeps --allow-unverified compatibility flag" \
     "${SCRIPT_DIR}/install.sh" --archive "$TEST_TARBALL" --allow-unverified --version
 assert_ok "install.sh runs setup.sh ephemerally (default mode leaves nothing behind)" \
     "${SCRIPT_DIR}/install.sh" --archive "$TEST_TARBALL" --sha256 "$TEST_SHA" --install-dir "${TMP_TEST_DIR}/should-not-exist" --version
