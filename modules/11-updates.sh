@@ -14,9 +14,14 @@ module_11_updates() {
 
     local server_label="${CLI_SERVER_NAME:-${SERVER_NAME:-almalinux-10}}"
     if [[ -f "${SERVER_IDENTITY_FILE:-/etc/server-identity}" ]]; then
-        local id_name
+        local id_host id_name
+        id_host="$(awk -F= '$1=="HOSTNAME"{print $2; exit}' "${SERVER_IDENTITY_FILE:-/etc/server-identity}" || true)"
         id_name="$(awk -F= '$1=="NAME"{print $2; exit}' "${SERVER_IDENTITY_FILE:-/etc/server-identity}" || true)"
-        [[ -n "$id_name" ]] && server_label="$id_name"
+        if [[ -n "$id_host" ]]; then
+            server_label="$id_host"
+        elif [[ -n "$id_name" ]]; then
+            server_label="$id_name"
+        fi
     fi
 
     local auto_conf="/etc/dnf/automatic.conf"

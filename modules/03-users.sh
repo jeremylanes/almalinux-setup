@@ -103,6 +103,92 @@ remove_user() {
     log_ok "Removed user '${username}'."
 }
 
+# List regular human/login user accounts (UID 1000..65533) other than root,
+# the configured admin user, and the active SUDO_USER (if any).
+list_other_regular_users() {
+    local admin_user="${1:-${ADMIN_USER:-lane}}"
+    local passwd_file="${2:-/etc/passwd}"
+    local active_sudo="${SUDO_USER:-}"
+
+    [[ -r "$passwd_file" ]] || return 0
+
+    awk -F: -v admin="$admin_user" -v sudo_u="$active_sudo" '
+        {
+            uid = $3 + 0
+            if (uid >= 1000 && uid < 65534 && $1 != "root" && $1 != admin && (sudo_u == "" || $1 != sudo_u)) {
+                print $1
+            }
+        }
+    ' "$passwd_file"
+}
+
+# Interactive end-of-setup cleanup: for each regular user account other than
+# ADMIN_USER (e.g., pre-installed cloud user like 'almalinux'), explicitly ask
+# whether to remove the account and its home directory. Never auto-deletes in
+# non-interactive mode.
+prompt_cleanup_other_users() {
+    local admin_user="${1:-${ADMIN_USER:-lane}}"
+    local passwd_file="${2:-/etc/passwd}"
+
+    local other_users=()
+    local u
+    while IFS= read -r u; do
+        [[ -n "$u" ]] && other_users+=("$u")
+    done < <(list_other_regular_users "$admin_user" "$passwd_file")
+
+    if [[ "${#other_users[@]}" -eq 0 ]]; then
+        log_debug "No other regular user accounts found besides '${admin_user}'."
+        return 0
+    fi
+
+    log_section "Optional Cleanup: Other Regular User Accounts"
+    local uid home_dir
+    for u in "${other_users[@]}"; do
+        uid="$(awk -F: -v user="$u" '$1 == user { print $3; exit }' "$passwd_file")"
+        home_dir="$(awk -F: -v user="$u" '$1 == user { print $6; exit }' "$passwd_file")"
+
+        if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+            log_dryrun "Would prompt to delete extra regular user '${u}' (uid=${uid}, home=${home_dir})."
+            continue
+        fi
+
+        if [[ "${NON_INTERACTIVE:-0}" -eq 1 || ! -t 0 ]]; then
+            log_info "Extra regular user detected: '${u}' (uid=${uid}, home=${home_dir}). Remove manually if unwanted: sudo userdel -r ${u}"
+            continue
+        fi
+
+        if confirm_action "Delete extra user '${u}' (uid=${uid}, home=${home_dir}) and its home directory?" "false"; then
+            local sudo_file="/etc/sudoers.d/20-user-${u}"
+            if [[ -f "$sudo_file" ]]; then
+                backup_file "$sudo_file"
+                rm -f "$sudo_file"
+            fi
+            local cloud_sudo="/etc/sudoers.d/90-cloud-init-users"
+            if [[ -f "$cloud_sudo" ]] && grep -Eq "^[[:space:]]*${u}[[:space:]]+" "$cloud_sudo"; then
+                local tmp_cs
+                tmp_cs="$(mktemp)"
+                register_temp_path "$tmp_cs"
+                awk -v user="$u" '$1 == user { next } { print }' "$cloud_sudo" >"$tmp_cs"
+                write_file_atomic "$tmp_cs" "$cloud_sudo" 0440 root:root visudo -cf
+                rm -f "$tmp_cs"
+            fi
+            if command -v loginctl >/dev/null 2>&1; then
+                loginctl terminate-user "$u" >/dev/null 2>&1 || true
+            fi
+            if userdel -r "$u"; then
+                if declare -f record_operation >/dev/null 2>&1; then
+                    record_operation "user" "non-reversible" "Deleted extra regular user '${u}' and home directory"
+                fi
+                log_ok "Deleted user '${u}' and its home directory."
+            else
+                log_warn "Could not delete user '${u}' automatically; inspect active processes or run: sudo userdel -r ${u}"
+            fi
+        else
+            log_info "Kept user '${u}'."
+        fi
+    done
+}
+
 grant_directory_access() {
     local username="$1"
     local target_dir="$2"

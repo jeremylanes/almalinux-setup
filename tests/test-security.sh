@@ -479,9 +479,34 @@ source "${SCRIPT_DIR}/modules/03-users.sh"
 
 FQDN_FILE="${TMP_DIR}/server-identity-fqdn"
 SERVER_DOMAIN="prod.internal" ensure_server_identity "$FQDN_FILE" "shuri" "false" >/dev/null
-assert_eq "FQDN hostname constructed from NAME + SERVER_DOMAIN" "shuri.prod.internal" "$(awk -F= '$1=="HOSTNAME"{print $2}' "$FQDN_FILE")"
+FQDN_FIRST="$(awk -F= '$1=="HOSTNAME"{print $2}' "$FQDN_FILE")"
+assert_ok "FQDN hostname constructed from NAME + 7-digit ID + SERVER_DOMAIN" \
+    bash -c "[[ '$FQDN_FIRST' =~ ^shuri-[0-9]{7}\.prod\.internal$ ]]"
 SERVER_DOMAIN="other.internal" ensure_server_identity "$FQDN_FILE" "vision" "false" >/dev/null
-assert_eq "existing FQDN hostname preserved on re-run" "shuri.prod.internal" "$(awk -F= '$1=="HOSTNAME"{print $2}' "$FQDN_FILE")"
+assert_eq "existing FQDN hostname preserved on re-run" "$FQDN_FIRST" "$(awk -F= '$1=="HOSTNAME"{print $2}' "$FQDN_FILE")"
+
+# Test detection of other regular users for end-of-setup cleanup prompt
+MOCK_PASSWD="${TMP_DIR}/mock-passwd"
+cat >"$MOCK_PASSWD" <<'EOF'
+root:x:0:0:root:/root:/bin/bash
+sshd:x:74:74:Privilege-separated SSH:/usr/share/empty.sshd:/usr/sbin/nologin
+systemd-network:x:192:192:systemd Network Management:/:/usr/sbin/nologin
+almalinux:x:1000:1000:Cloud User:/home/almalinux:/bin/bash
+lane:x:1001:1001::/home/lane:/bin/fish
+deploy:x:1002:1002::/home/deploy:/bin/bash
+nobody:x:65534:65534:Kernel Overflow User:/:/sbin/nologin
+EOF
+OTHER_USERS="$(SUDO_USER="" list_other_regular_users "lane" "$MOCK_PASSWD")"
+assert_ok "list_other_regular_users detects pre-existing 'almalinux' account" grep -Fxq "almalinux" <<<"$OTHER_USERS"
+assert_ok "list_other_regular_users detects extra regular user 'deploy'" grep -Fxq "deploy" <<<"$OTHER_USERS"
+assert_fail "list_other_regular_users excludes admin user 'lane'" grep -Fxq "lane" <<<"$OTHER_USERS"
+assert_fail "list_other_regular_users excludes root" grep -Fxq "root" <<<"$OTHER_USERS"
+assert_fail "list_other_regular_users excludes nobody (65534)" grep -Fxq "nobody" <<<"$OTHER_USERS"
+assert_fail "list_other_regular_users excludes system users (<1000)" grep -Fxq "sshd" <<<"$OTHER_USERS"
+OTHER_WITH_SUDO="$(SUDO_USER="deploy" list_other_regular_users "lane" "$MOCK_PASSWD")"
+assert_fail "list_other_regular_users excludes active SUDO_USER 'deploy'" grep -Fxq "deploy" <<<"$OTHER_WITH_SUDO"
+assert_ok "setup.sh invokes prompt_cleanup_other_users at the end of --all" \
+    grep -Fq "prompt_cleanup_other_users" "${SCRIPT_DIR}/setup.sh"
 
 # Test cloud-init preserve_hostname drop-in behavior
 CLOUD_DIR="${TMP_DIR}/fake-etc-cloud"

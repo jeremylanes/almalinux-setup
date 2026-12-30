@@ -12,6 +12,18 @@ _read_identity_value() {
     awk -F'=' -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
 }
 
+# Generate a cryptographically random 7-digit numeric server ID (1000000-9999999).
+_generate_numeric_host_id() {
+    local raw_num=""
+    if [[ -r /dev/urandom ]] && command -v od >/dev/null 2>&1; then
+        raw_num="$(od -An -N4 -tu4 /dev/urandom | tr -d '[:space:]')"
+    fi
+    if [[ ! "$raw_num" =~ ^[0-9]+$ ]]; then
+        raw_num="$(( (RANDOM * 32768) + RANDOM ))"
+    fi
+    printf '%07d' "$(( (raw_num % 9000000) + 1000000 ))"
+}
+
 # Prevent cloud-init (present on most VPS platforms) from reverting the
 # configured hostname after reboot. No-op if cloud-init directory is absent.
 ensure_cloud_init_preserve_hostname() {
@@ -39,9 +51,10 @@ ensure_server_identity() {
     local requested_name="${2:-${CLI_SERVER_NAME:-${SERVER_NAME:-}}}"
     local apply_hostnamectl="${3:-true}"
 
-    local existing_uuid="" existing_name="" existing_hostname=""
+    local existing_uuid="" existing_host_id="" existing_name="" existing_hostname=""
     if [[ -f "$identity_file" ]]; then
         existing_uuid="$(_read_identity_value "$identity_file" "UUID")"
+        existing_host_id="$(_read_identity_value "$identity_file" "HOST_ID")"
         existing_name="$(_read_identity_value "$identity_file" "NAME")"
         existing_hostname="$(_read_identity_value "$identity_file" "HOSTNAME")"
     fi
@@ -93,13 +106,27 @@ ensure_server_identity() {
         fi
     fi
 
-    local final_hostname="${existing_hostname:-$final_name}"
-    if [[ -n "${SERVER_DOMAIN:-}" && "$final_hostname" != *.* ]]; then
-        if ! validate_fqdn "${SERVER_DOMAIN}"; then
-            log_error "Invalid SERVER_DOMAIN '${SERVER_DOMAIN}'."
+    local final_host_id="$existing_host_id"
+    local final_hostname="$existing_hostname"
+    if [[ -z "$final_hostname" ]]; then
+        if [[ -z "$final_host_id" ]]; then
+            final_host_id="$(_generate_numeric_host_id)"
+            log_info "Generated numeric server ID: ${final_host_id}"
+        fi
+        final_hostname="${final_name}-${final_host_id}"
+        if ! validate_hostname "$final_hostname"; then
+            log_error "Generated hostname '${final_hostname}' exceeds RFC 1123 limits (keep base server name <= 55 characters)."
             return "$EXIT_VALIDATION"
         fi
-        final_hostname="${final_name}.${SERVER_DOMAIN}"
+        if [[ -n "${SERVER_DOMAIN:-}" ]]; then
+            if ! validate_fqdn "${SERVER_DOMAIN}"; then
+                log_error "Invalid SERVER_DOMAIN '${SERVER_DOMAIN}'."
+                return "$EXIT_VALIDATION"
+            fi
+            final_hostname="${final_hostname}.${SERVER_DOMAIN}"
+        fi
+    elif [[ -z "$final_host_id" && "$final_hostname" =~ -([0-9]{7})(\.|$) ]]; then
+        final_host_id="${BASH_REMATCH[1]}"
     fi
 
     local tmp_id
@@ -107,6 +134,7 @@ ensure_server_identity() {
     register_temp_path "$tmp_id"
     cat >"$tmp_id" <<EOF
 UUID=${final_uuid}
+HOST_ID=${final_host_id}
 NAME=${final_name}
 HOSTNAME=${final_hostname}
 EOF
@@ -149,7 +177,7 @@ EOF
         ensure_cloud_init_preserve_hostname "/etc/cloud"
     fi
 
-    log_ok "Server identity verified (${identity_file}): UUID=${final_uuid} NAME=${final_name}"
+    log_ok "Server identity verified (${identity_file}): UUID=${final_uuid} HOSTNAME=${final_hostname}"
 }
 
 module_02_identity() {

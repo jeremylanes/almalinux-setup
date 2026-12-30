@@ -103,15 +103,23 @@ init_backup_session
 ID_FILE="${TMP_DIR}/server-identity"
 assert_ok "create initial server identity" ensure_server_identity "$ID_FILE" "stark" "false"
 UUID_FIRST="$(awk -F= '$1=="UUID"{print $2}' "$ID_FILE")"
+HOST_ID_FIRST="$(awk -F= '$1=="HOST_ID"{print $2}' "$ID_FILE")"
 NAME_FIRST="$(awk -F= '$1=="NAME"{print $2}' "$ID_FILE")"
+HOSTNAME_FIRST="$(awk -F= '$1=="HOSTNAME"{print $2}' "$ID_FILE")"
 assert_eq "initial NAME matches requested" "stark" "$NAME_FIRST"
 assert_ok "initial UUID is valid format" bash -c "[[ '$UUID_FIRST' =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]"
+assert_ok "initial HOST_ID is 7 random digits" bash -c "[[ '$HOST_ID_FIRST' =~ ^[0-9]{7}$ ]]"
+assert_eq "initial HOSTNAME combines NAME and numeric HOST_ID" "stark-${HOST_ID_FIRST}" "$HOSTNAME_FIRST"
 
 assert_ok "re-run server identity with different name" ensure_server_identity "$ID_FILE" "vision" "false"
 UUID_SECOND="$(awk -F= '$1=="UUID"{print $2}' "$ID_FILE")"
+HOST_ID_SECOND="$(awk -F= '$1=="HOST_ID"{print $2}' "$ID_FILE")"
 NAME_SECOND="$(awk -F= '$1=="NAME"{print $2}' "$ID_FILE")"
+HOSTNAME_SECOND="$(awk -F= '$1=="HOSTNAME"{print $2}' "$ID_FILE")"
 assert_eq "UUID preserved across re-run" "$UUID_FIRST" "$UUID_SECOND"
+assert_eq "HOST_ID preserved across re-run" "$HOST_ID_FIRST" "$HOST_ID_SECOND"
 assert_eq "NAME preserved across re-run" "stark" "$NAME_SECOND"
+assert_eq "HOSTNAME preserved across re-run" "$HOSTNAME_FIRST" "$HOSTNAME_SECOND"
 
 printf '\n=== 3. Backup, Double-Write, and Full Rollback ===\n'
 BACKUP_SESSION_DIR=""

@@ -330,6 +330,13 @@ main() {
             done
 
             _ROLLBACK_ON_ERROR=0
+            if [[ "$DRY_RUN" -eq 0 ]]; then
+                if ! declare -f prompt_cleanup_other_users >/dev/null 2>&1; then
+                    # shellcheck source=modules/03-users.sh
+                    source "${SCRIPT_ROOT}/modules/03-users.sh"
+                fi
+                prompt_cleanup_other_users "$ADMIN_USER"
+            fi
             log_ok "almalinux-setup completed successfully."
             exit "$EXIT_OK"
             ;;
