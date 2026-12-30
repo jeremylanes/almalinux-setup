@@ -499,6 +499,16 @@ assert_fail "validate_docker_published_ports_lines rejects explicit public IPv4 
 assert_fail "validate_docker_published_ports_lines rejects explicit public IPv6 bind [2a02:...]:6379" validate_docker_published_ports_lines "$BAD_PUBLIC_IPV6"
 assert_fail "validate_docker_published_ports_lines rejects port range 80-81 even on Traefik" validate_docker_published_ports_lines "$BAD_PORT_RANGE"
 
+# Docker group policy: admin allowed when DOCKER_ADD_ADMIN_USER=true, non-admin users ALWAYS blocked
+assert_ok "verify_docker_group_policy allows admin-only membership when DOCKER_ADD_ADMIN_USER=true" \
+    env DOCKER_ADD_ADMIN_USER=true bash -c "source '${SCRIPT_DIR}/lib/logging.sh'; source '${SCRIPT_DIR}/modules/13-containers.sh'; verify_docker_group_policy lane 'docker:x:990:lane'"
+assert_fail "verify_docker_group_policy rejects non-admin member even when DOCKER_ADD_ADMIN_USER=true" \
+    env DOCKER_ADD_ADMIN_USER=true bash -c "source '${SCRIPT_DIR}/lib/logging.sh'; source '${SCRIPT_DIR}/modules/13-containers.sh'; verify_docker_group_policy lane 'docker:x:990:lane,api-deploy'"
+assert_fail "verify_docker_group_policy rejects admin member when DOCKER_ADD_ADMIN_USER=false" \
+    env DOCKER_ADD_ADMIN_USER=false bash -c "source '${SCRIPT_DIR}/lib/logging.sh'; source '${SCRIPT_DIR}/modules/13-containers.sh'; verify_docker_group_policy lane 'docker:x:990:lane'"
+assert_ok "verify_docker_group_policy accepts empty docker group when DOCKER_ADD_ADMIN_USER=false" \
+    env DOCKER_ADD_ADMIN_USER=false bash -c "source '${SCRIPT_DIR}/lib/logging.sh'; source '${SCRIPT_DIR}/modules/13-containers.sh'; verify_docker_group_policy lane 'docker:x:990:'"
+
 printf '\n=== 8. Identity SERVER_DOMAIN FQDN & Users RBAC Safety ===\n'
 # shellcheck source=../modules/02-identity.sh
 source "${SCRIPT_DIR}/modules/02-identity.sh"

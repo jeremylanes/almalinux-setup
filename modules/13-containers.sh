@@ -41,15 +41,39 @@ verify_docker_no_tcp_exposure() {
     return 0
 }
 
-# Verify ADMIN_USER is NOT a member of the root-equivalent docker group.
-verify_admin_not_in_docker_group() {
+# Verify docker group membership obeys policy:
+# - When DOCKER_ADD_ADMIN_USER=true: ONLY ADMIN_USER may belong to 'docker'
+#   (any other non-admin account in 'docker' fails closed).
+# - When DOCKER_ADD_ADMIN_USER=false: NO user (not even ADMIN_USER) may belong to 'docker'.
+verify_docker_group_policy() {
     local admin_user="${1:-${ADMIN_USER:-lane}}"
-    if id "$admin_user" >/dev/null 2>&1; then
-        if id -nG "$admin_user" | tr ' ' '\n' | grep -Fxq "docker"; then
-            log_error "Security invariant violated: user '${admin_user}' belongs to the 'docker' group (root-equivalent privileges)."
+    local group_entry="${2:-$(getent group docker 2>/dev/null || true)}"
+
+    if [[ -z "$group_entry" ]]; then
+        return 0
+    fi
+
+    local members_csv
+    members_csv="$(awk -F: '{print $4}' <<<"$group_entry")"
+    if [[ -z "$members_csv" ]]; then
+        return 0
+    fi
+
+    local members=()
+    IFS=',' read -r -a members <<<"$members_csv"
+    local m
+    for m in "${members[@]}"; do
+        [[ -z "$m" ]] && continue
+        if [[ "${DOCKER_ADD_ADMIN_USER:-true}" == "true" ]]; then
+            if [[ "$m" != "$admin_user" ]]; then
+                log_error "Security invariant violated: non-admin user '${m}' belongs to the root-equivalent 'docker' group (only '${admin_user}' is permitted)."
+                return 1
+            fi
+        else
+            log_error "Security invariant violated: user '${m}' belongs to the 'docker' group while DOCKER_ADD_ADMIN_USER=false."
             return 1
         fi
-    fi
+    done
     return 0
 }
 
@@ -301,8 +325,25 @@ module_13_containers() {
         verify_docker_socket_permissions "/var/run/docker.sock" || return "$EXIT_VALIDATION"
         log_ok "Verified /var/run/docker.sock permissions (0660 root:docker)."
 
-        verify_admin_not_in_docker_group "${ADMIN_USER:-lane}" || return "$EXIT_VALIDATION"
-        log_ok "Verified '${ADMIN_USER:-lane}' is not in the root-equivalent 'docker' group."
+        local admin_user="${ADMIN_USER:-lane}"
+        if [[ "${DOCKER_ADD_ADMIN_USER:-true}" == "true" ]] && id "$admin_user" >/dev/null 2>&1 && getent group docker >/dev/null 2>&1; then
+            if ! id -nG "$admin_user" | tr ' ' '\n' | grep -Fxq "docker"; then
+                usermod -aG docker "$admin_user"
+                if declare -f record_operation >/dev/null 2>&1; then
+                    record_operation "user" "partial" "Added primary admin '${admin_user}' to 'docker' group (non-admin accounts remain blocked)"
+                fi
+                log_ok "Added primary admin '${admin_user}' to 'docker' group (reconnect SSH for group membership to take effect)."
+            else
+                log_ok "Primary admin '${admin_user}' already in 'docker' group."
+            fi
+        fi
+
+        verify_docker_group_policy "$admin_user" || return "$EXIT_VALIDATION"
+        if [[ "${DOCKER_ADD_ADMIN_USER:-true}" == "true" ]]; then
+            log_ok "Verified 'docker' group restricted exclusively to primary admin '${admin_user}' (no non-admin members)."
+        else
+            log_ok "Verified no users belong to the root-equivalent 'docker' group."
+        fi
 
         audit_docker_published_ports || return "$EXIT_VALIDATION"
         log_ok "Verified no unauthorized wildcard Docker container port publications."

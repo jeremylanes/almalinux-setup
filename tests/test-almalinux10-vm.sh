@@ -99,8 +99,10 @@ verify_live_services_and_network() {
     docker --version >/dev/null
     docker compose version >/dev/null
     ! ss -tlpnH | grep -Eq '(:2375|:2376)\b' || { log_error "Docker TCP socket exposed!"; return 1; }
-    ! id -nG lane | tr ' ' '\n' | grep -Fxq "docker" || { log_error "lane must not be in docker group!"; return 1; }
-    log_ok "Docker CE, Compose, closed TCP socket, and group invariant verified."
+    # shellcheck source=../modules/13-containers.sh
+    source "${SCRIPT_DIR}/modules/13-containers.sh"
+    verify_docker_group_policy lane || { log_error "docker group policy violated!"; return 1; }
+    log_ok "Docker CE, Compose, closed TCP socket, and docker group policy verified."
 
     # CLI tools & Git (ensure /usr/local/bin is in PATH under sudo secure_path)
     export PATH="/usr/local/sbin:/usr/local/bin:${PATH}"

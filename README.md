@@ -63,7 +63,7 @@ sudo bash /tmp/almalinux-setup.sh --strict --ref <commit-sha-or-tag> --sha256 <6
 | **Audit & Logging** | `audit` + `audit-rules` (`augenrules --load`), persistent `journald`, `rsyslog` + logrotate, optional TLS remote forwarding + SELinux-safe `audisp-syslog` |
 | **Updates & Kernel** | `dnf-automatic` (security updates only, `reboot = never` default), Docker-safe `sysctl` hardening, core dumps disabled |
 | **Tools & Fish** | `neovim`, `bat`, `btop`, `git`, `herdr` (SHA-256 verified), `fish`, `rg`, `fd-find`, `fzf`, `jq`, `ncdu`, `rsync`, `tree`, `lsof`, `strace`, `tcpdump`, `bind-utils`, `iproute`, `iputils`, `bash-completion`, `chrony` (no `htop`/`tmux`/`zellij`) |
-| **Containers** | Official Docker CE + Compose V2 (`gpgcheck=1`), hardened `daemon.json` keeping default production firewall backend (no experimental `nftables`, `iptables`/`ip6tables` intact), `0660 root:docker` socket, no TCP `2375`/`2376`, `lane` never added to `docker` group, strict Traefik-only wildcard port audit (`80`/`443`) |
+| **Containers** | Official Docker CE + Compose V2 (`gpgcheck=1`), hardened `daemon.json` keeping default production firewall backend (no experimental `nftables`, `iptables`/`ip6tables` intact), `0660 root:docker` socket, no TCP `2375`/`2376`, `docker` group restricted exclusively to primary admin `lane` (`DOCKER_ADD_ADMIN_USER="true"`, non-admin accounts strictly blocked), strict Traefik-only public port audit (`80`/`443`) |
 
 ---
 

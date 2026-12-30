@@ -390,6 +390,10 @@ validate_all_configs() {
         log_error "Unsupported CONTAINER_ENGINE '${CONTAINER_ENGINE:-}'. Expected 'docker'."
         errors=1
     fi
+    if ! validate_bool "${DOCKER_ADD_ADMIN_USER:-true}"; then
+        log_error "DOCKER_ADD_ADMIN_USER must be 'true' or 'false'."
+        errors=1
+    fi
     if [[ "${DOCKER_AUTO_ADD_USERS:-}" != "false" ]]; then
         log_error "Security invariant violated: DOCKER_AUTO_ADD_USERS must remain 'false'."
         errors=1

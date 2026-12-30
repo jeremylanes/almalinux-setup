@@ -366,10 +366,29 @@ module_15_validation() {
         _report_line SKIP "Docker socket permissions" "/var/run/docker.sock not present"
     fi
 
-    if id "$admin_user" >/dev/null 2>&1 && id -nG "$admin_user" | tr ' ' '\n' | grep -Fxq "docker"; then
-        _report_line FAIL "Admin not in docker group" "${admin_user} has root-equivalent docker group access"
+    local _val_root
+    _val_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    if [[ -f "${_val_root}/modules/13-containers.sh" ]]; then
+        # shellcheck source=./13-containers.sh
+        source "${_val_root}/modules/13-containers.sh"
+    fi
+
+    if [[ "${DOCKER_ADD_ADMIN_USER:-true}" == "true" ]]; then
+        if id "$admin_user" >/dev/null 2>&1 && id -nG "$admin_user" | tr ' ' '\n' | grep -Fxq "docker"; then
+            if declare -f verify_docker_group_policy >/dev/null 2>&1 && verify_docker_group_policy "$admin_user" >/dev/null 2>&1; then
+                _report_line OK "Docker group access" "only ${admin_user} (non-admin accounts blocked)"
+            else
+                _report_line FAIL "Docker group access" "unauthorized non-admin user found in docker group"
+            fi
+        else
+            _report_line FAIL "Docker group access" "${admin_user} missing from docker group (DOCKER_ADD_ADMIN_USER=true)"
+        fi
     else
-        _report_line OK "Admin not in docker group"
+        if declare -f verify_docker_group_policy >/dev/null 2>&1 && ! verify_docker_group_policy "$admin_user" >/dev/null 2>&1; then
+            _report_line FAIL "Admin not in docker group" "unexpected member in docker group"
+        else
+            _report_line OK "Admin not in docker group"
+        fi
     fi
 
     if [[ -f "${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}" ]]; then
@@ -381,11 +400,7 @@ module_15_validation() {
     fi
 
     if command -v docker >/dev/null 2>&1 && is_service_active docker; then
-        local _val_root
-        _val_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-        if [[ -f "${_val_root}/modules/13-containers.sh" ]]; then
-            # shellcheck source=./13-containers.sh
-            source "${_val_root}/modules/13-containers.sh"
+        if declare -f audit_docker_published_ports >/dev/null 2>&1; then
             if audit_docker_published_ports >/dev/null 2>&1; then
                 _report_line OK "Docker published ports" "only Traefik (80/443) or loopback/private binds"
             else

@@ -73,6 +73,8 @@ assert_eq "ADMIN_SUDO_NOPASSWD defaults to true (passwordless key-only admin wor
 assert_eq "NEOVIM_INSTALL_OFFICIAL defaults to true" "true" "${NEOVIM_INSTALL_OFFICIAL:-}"
 assert_eq "NEOVIM_VERSION targets v0.13.0" "v0.13.0" "${NEOVIM_VERSION:-}"
 assert_eq "ENABLE_LAZYVIM defaults to true" "true" "${ENABLE_LAZYVIM:-}"
+assert_eq "DOCKER_ADD_ADMIN_USER defaults to true" "true" "${DOCKER_ADD_ADMIN_USER:-}"
+assert_eq "DOCKER_AUTO_ADD_USERS stays false (non-admin invariant)" "false" "${DOCKER_AUTO_ADD_USERS:-}"
 assert_ok "SSH_PREFERRED_PUBKEY_ALGS includes ssh-ed25519, ecdsa, and sk-ssh-ed25519" \
     bash -c "[[ '${SSH_PREFERRED_PUBKEY_ALGS:-}' == *'ssh-ed25519'* && '${SSH_PREFERRED_PUBKEY_ALGS:-}' == *'ecdsa-sha2-nistp256'* && '${SSH_PREFERRED_PUBKEY_ALGS:-}' == *'sk-ssh-ed25519@openssh.com'* ]]"
 assert_ok "modules/01-system.sh explicitly installs sudo in core_pkgs" \
@@ -131,6 +133,17 @@ assert_fail "reject DOCKER_AUTO_ADD_USERS=true" bash -c "
     source '${SCRIPT_DIR}/lib/common.sh'
     load_configs '${SCRIPT_DIR}/config'
     DOCKER_AUTO_ADD_USERS=true
+    validate_all_configs
+"
+
+# Negative test: reject invalid DOCKER_ADD_ADMIN_USER
+assert_fail "reject invalid DOCKER_ADD_ADMIN_USER=maybe" bash -c "
+    source '${SCRIPT_DIR}/lib/logging.sh'
+    source '${SCRIPT_DIR}/lib/validation.sh'
+    source '${SCRIPT_DIR}/lib/backup.sh'
+    source '${SCRIPT_DIR}/lib/common.sh'
+    load_configs '${SCRIPT_DIR}/config'
+    DOCKER_ADD_ADMIN_USER=maybe
     validate_all_configs
 "
 
